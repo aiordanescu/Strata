@@ -12,7 +12,8 @@ Base: Niko1221/Strata **v0.2.27** (`117c554a8`). The adapter math is ported from
 ## NVIDIA quickstart (Linux)
 
 **Status:** this branch is built for NVIDIA (CUDA 12.9) but hasn't been run on an NVIDIA card yet. Every step below is
-how it runs on our RX 6900 XT; only the build step differs. Please report problems as an issue on this fork.
+how it runs on our RX 6900 XT; only the build step differs. That includes the MTP drafter under the loop (step 4):
+its CUDA path compiles, and has never been run on an NVIDIA card. Please report problems as an issue on this fork.
 
 ### 1. What you need
 
@@ -55,6 +56,8 @@ hf download sliderforthewin/Looped-Qwen4-35B-A3B --revision 7b08957 --local-dir 
   --include "ckpt_best_alesha_v3.safetensors" "ckpt_best_alesha_v3.json"
 # loop adapter option B, Strata's own:
 hf download strata-engine/Qwen4-35B-A3B-Strata --local-dir . --include "Qwen4-35B-A3B-Loop.safetensors"
+# optional, the MTP drafter (speculative decoding, also under the loop):
+hf download strata-engine/Qwen4-35B-A3B-Strata --local-dir . --include "Qwen4-35B-A3B-MTP.strata"
 ```
 
 The tokenizer has to sit next to the pack (`tokenizer/`), or the setup in step 4 fails.
@@ -102,6 +105,19 @@ print("ok:", cfg)
 PY
 ```
 
+**Optional: the MTP drafter under the loop.** The control server removes `--mtp` from a looped start, so the drafter
+file goes into the config's `env` block (not yet run on NVIDIA, see Status; remove the block, or set
+`"STRATA_Q4_LOOP_MTP": "0"`, to go back to the loop without a drafter):
+
+```sh
+python3 - "$CFG" ~/strata-models/qwen4/Qwen4-35B-A3B-MTP.strata <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d.setdefault("env", {})["STRATA_Q4_LOOP_MTP_FILE"] = sys.argv[2]
+json.dump(d, open(sys.argv[1], "w"), indent=1)
+PY
+```
+
 For **Strata's own adapter** instead, pass `~/strata-models/qwen4/Qwen4-35B-A3B-Loop.safetensors` and `2`. The
 engine picks the code path from the file's format. For **stock**, remove `--loop-adapter` / `--loop-passes` and
 `qwen4_loop` from the config.
@@ -132,10 +148,27 @@ strata-q4-lite --serve --model Qwen4-35B-A3B-Balanced.strata --ple-gguf Qwen4-35
   --loop-adapter ckpt_best_alesha_v3.safetensors --loop-passes 3
 ```
 
+With the MTP drafter (speculative decoding) under the loop, add the drafter file. It is on whenever `--mtp` is given
+together with a loop adapter:
+
+```sh
+strata-q4-lite --serve ... --loop-adapter ckpt_best_alesha_v3.safetensors --loop-passes 3 \
+  --mtp Qwen4-35B-A3B-MTP.strata                    # add --loop-mtp off to drop the drafter while the loop runs
+```
+
 The sidecar `ckpt_best_alesha_v3.json` (same stem) is read when it is next to the `.safetensors`; it carries the forms
 the adapter was trained with. Through `strata serve`, put the adapter path in the run config as `qwen4_loop` too (the
 server drops loop flags without it) and set `"loop_direct_t1": false` if thinking-off requests should loop as well
 (the server otherwise sends them to the stock pass; a request can always pick with `"loop_passes": 1 | T`).
+
+The drafter through `strata serve`: the control server takes `--mtp` out of a looped start and drops flags it does not
+know (`--loop-mtp`), so both go in the run config's `env` block, which it passes to the engine unchanged:
+
+```json
+"env": { "STRATA_Q4_LOOP_MTP_FILE": "/path/to/Qwen4-35B-A3B-MTP.strata" }
+```
+
+`"env": { "STRATA_Q4_LOOP_MTP": "0" }` is the off switch there.
 
 Files: `ckpt_best_alesha_v3.safetensors` + `ckpt_best_alesha_v3.json`, revision `7b08957` of the HF repo (730 F32
 tensors, 104.6 MB).
@@ -144,6 +177,9 @@ tensors, 104.6 MB).
 |---|---|
 | `--loop-adapter FILE` | The adapter. `format: alesha-v3` in the safetensors metadata (or `workspace_entry.*` tensors) picks this path; `strata_dual_coda_loop_v1` picks Strata's own. |
 | `--loop-passes T` | Core passes, 2..8 for a v3 adapter (Titus's is trained for 3). A request's `loop_passes: 1` runs the exact stock pass, which for this adapter is also the reference's T=1 control (all its LoRAs are zero). |
+| `--mtp FILE` with a loop adapter | The MTP drafter (`Qwen4-35B-A3B-MTP.strata`) runs under the loop, with either adapter format, for looped and `loop_passes: 1` requests. Greedy output is the same token sequence as without the drafter (see Checks). On a looped start the drafter is allocated before the experts are placed, so the default `--vram-reserve` is enough. It takes about 1.2 GB of VRAM at 128K context, which on a card that does not hold every expert means fewer experts on the card; see Speed and memory for when it pays. |
+| `--loop-mtp off`, `STRATA_Q4_LOOP_MTP=0` | The off switch: the drafter is dropped while a loop adapter is loaded, as before this change (`the MTP drafter is off while the Loop runs`). `--loop-mtp on` is accepted and is the default. |
+| `STRATA_Q4_LOOP_MTP_FILE=FILE` | The drafter file for a looped start whose `--mtp` did not arrive. Strata's control server (0.1.74.4) removes `--mtp` from the engine's arguments when a loop is configured, so through `strata serve` the drafter is turned on with this variable in the run config's `"env"` (below). Read only when a loop adapter is given and there is no `--mtp`. |
 | `--loop-expert-weight F`, `STRATA_Q4_LOOP_EXPERT_WEIGHT=F` | Expert placement: the core layers' (12..27) STRP scores are multiplied by F before the hottest experts are put on the card. Default: T while an adapter is loaded (those layers run T times per token). `1` keeps the file's order. |
 
 ## What runs
@@ -164,10 +200,30 @@ layer 12; `m_prev` is the residual leaving layer 27. Each extra pass p = 1..T-1:
 Titus's checkpoint has LoRA tensors on every core and coda projection, but every LoRA B is zero, so they do nothing;
 the loader reads them, checks they are zero and skips them. q4-lite has no projection-level LoRA hooks, so an adapter
 with trained LoRAs (e.g. xupremix's) is refused with a message, as is LoopCD (`loop_cd_omega` other than 0; Titus's is
-0). The MTP drafter is off while a loop runs (Strata's rule for its own Loop too).
+0).
+
+**The MTP drafter under the loop.** Upstream turns the drafter off whenever a loop is loaded. Here it stays on
+(`--mtp` with a loop adapter; `--loop-mtp off` restores the upstream rule). CUDA graphs are off under a loop, so the
+drafter does not use the graph-based verify windows; it runs the engine's host cycle, which needs no graphs on any
+backend:
+
+- the drafter proposes K tokens (default 2, `--spec K`) from the last residual streams;
+- the target runs one verify window over the pending token and the drafts, with all T core passes, in the mixers'
+  verify mode: every pass's GDN state slot and attention KV slot keeps an undo record (these per-pass slots and
+  records already existed in Strata's mixers);
+- the host compares each row's token with the draft (greedy), or accepts each draft with its probability under the
+  request's sampler and penalties (the same lossless rule as upstream's sampling windows);
+- `spec_commit` rolls every pass's slots back to the kept prefix, the PLE history is restored and replayed, and the
+  drafter's own rows are rewritten with the true residuals of the kept tokens.
+
+A request with `"loop_passes": 1` on a looped engine runs the same cycle over the stock single pass. The idea of
+keeping the drafter on under this adapter comes from a user report on upstream issue
+[Niko1221/Strata#8066](https://github.com/Niko1221/Strata/issues/8066) (dvivarelli, 2026-12-05: 42 to 63 tok/s at T=3 on an
+RTX 4060 Ti with 79% of drafts accepted, no code shared); this is an independent implementation.
 
 Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for CUDA and HIP),
-`engine/src/q4lite/q4_engine.cu` (the extra passes), `engine/src/q4lite/q4_tier.cpp` + `q4_main.cpp` (placement weight).
+`engine/src/q4lite/q4_engine.cu` (the extra passes), `engine/src/q4lite/q4_tier.cpp` + `q4_main.cpp` (placement weight),
+`engine/src/q4lite/q4_mtp.cu` (`SpecDecoder::decode_host`, the drafter's cycle under a loop) + `q4_serve.hpp`.
 
 ## Build
 
@@ -186,11 +242,11 @@ Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for C
 | Platform | Status |
 |---|---|
 | AMD RX 6900 XT (gfx1030), CachyOS, ROCm 7.13.0a20260515 wheels | **Run and measured** (below) |
-| NVIDIA (CUDA 12.9, sm_86 / sm_89 / sm_120) | **Compiled only** (no NVIDIA card here) |
+| NVIDIA (CUDA 12.9, sm_86 / sm_89 / sm_120) | **Compiled only** (no NVIDIA card here), the drafter under the loop included: it uses no CUDA graphs, but that path has never run on an NVIDIA card. `--loop-mtp off` turns it off. |
 | Other AMD (gfx11 / gfx12 / gfx1151) | Same source, not built or run here |
 | Mac (Metal) | Not affected (separate engine, unchanged) |
 
-## Checks (RX 6900 XT, Balanced pack + PLE Q8_0, int8 KV, 128K context, 2026-12-04)
+## Checks (RX 6900 XT, Balanced pack + PLE Q8_0, int8 KV, 128K context, 2026-12-04 and 12-05)
 
 - **Load:** `loop v3 T=3 core=[12,28) entry rank 128, mixers at 15,19,23,27 (rank 128), t_max=3 s_hat=rms_match
   delta_rms=1, 202 all-zero LoRAs skipped, 730 tensors read, 0 unread`.
@@ -200,25 +256,87 @@ Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for C
 - **T=1 control:** with T=3 loaded, `loop_passes: 1` gives byte-identical output to stock on the same four prompts.
 - **Loop output:** T=3 answers the thinking prompt correctly (40 divisors) with different text; long story / code /
   needle answers are coherent; the needle is found at 2K and 34K with T=2 and T=3.
-- **Spec / MTP:** not applicable (the engine turns the drafter off while a loop runs).
+- **Drafter off (2026-12-05):** with `--loop-mtp off` / `STRATA_Q4_LOOP_MTP=0`, or without `--mtp`, the build with
+  the drafter change gives byte-identical greedy output to the build before it, stock and T=3, on the same four
+  prompts through the server.
+
+### The drafter under the loop (2026-12-05, same card and pack)
+
+The engine's own test, `strata-q4-lite ... --prompts FILE --gen N --mtp Qwen4-35B-A3B-MTP.strata`, decodes each
+prompt with plain greedy and then with the drafter and compares the token ids. Prompts: 12 mixed ones (a story, an
+essay, a limerick, Python / C++ / Rust / bash code, JSON, a translation, two maths questions, a proof; 4 of them with
+thinking on) and 8 short questions with thinking on, where the closing `</think>` is produced inside a drafted
+window. All runs: K=2 unless noted.
+
+| Adapter | Passes | Prompts x tokens | Cycle | Identical |
+|---|---:|---|---|---:|
+| Titus (alesha-v3) | T=3 | 12 x 320 | greedy | 12 / 12 |
+| Titus | T=3 | 12 x 320; 6 x 256 | host accept from the window logits (`--spec-host`, the path sampling and penalties use, at temperature 0) | 12 / 12; 6 / 6 |
+| Titus | T=3 | 8 thinking x 400 | greedy | 8 / 8 |
+| Titus | T=3 | 6 x 256 | K=1, K=3, and the older eager reference (`--spec-eager`) | 6 / 6 each |
+| Titus | T=2 | 12 x 320; 6 x 256 with `--spec-host` | greedy; host accept | 12 / 12; 6 / 6 |
+| Strata's own Loop | T=2 | 12 x 320; 6 x 256; 8 thinking x 400; 6 x 256 with `--spec-host` | greedy; greedy; greedy; host accept | 12 / 12; 6 / 6; 8 / 8; 6 / 6 |
+| Strata's own Loop | T=3 | 6 x 256 | greedy | 6 / 6 |
+
+No run differed, so the drafter is on for both adapter formats. The T=3 greedy, 6-prompt host-accept and thinking
+runs, the T=2 greedy run and the 6- and 8-prompt greedy runs of Strata's own Loop at T=2 were made on the final build
+with nothing else on the card; the other runs are from the build one step earlier, which differs only in when the
+drafter's memory is allocated. Drafts accepted in these runs: 80% of first drafts and 60% of second drafts on the
+mixed prompts (2.3 tokens per verify window), 88% and 72% on the thinking prompts (2.5).
+
+Through the server (`strata serve`, temperature 0, the four fixed prompts): T=3 with the drafter gives byte-identical
+text to T=3 without it, also with `loop_passes: 3` forced on all four; `loop_passes: 1` on the looped engine with the
+drafter gives byte-identical text to stock. Sampled requests (temperature 0.7 and 1.0, with and without thinking) and
+a greedy request with presence / frequency penalties return normal text; sampling uses the lossless acceptance rule,
+so its text is not comparable token by token. The server's `timings.draft_n` / `draft_n_accepted` report the drafts
+of each request.
 
 ## Speed and memory
 
-One request at a time, `bench.py` probes (fresh prompts, thinking off unless noted, `loop_passes` forced so
-thinking-off requests loop too). VRAM is the whole card including ~1.5 GB of desktop; RAM is the whole box.
+RX 6900 XT, 16 GB, **nothing else on the card** (no desktop session; 48 MiB in use before the engine starts), Ryzen 9
+5900X, 64 GB RAM. Balanced pack + PLE Q8_0, int8 KV, 128K context, default `--vram-reserve` unless noted. One request
+at a time through `strata serve`, a fresh server start per column, 2026-12-05. Probe:
+`tools/qwen4-titus/bench/speed_probe.py` (two prose and two code prompts of about 550 tokens, each sampled at
+temperature 0.7 and greedy, thinking off, `loop_passes` forced so they loop; then a 2.5K and a 36K prompt with a
+needle, found in every run). "+ drafter" is the same start with `Qwen4-35B-A3B-MTP.strata` (K=2).
 
-| | Stock | Titus T=2 | Titus T=3 | T=3, placement weight 1 | Strata's own Loop T=2 (v0.2.27 release) |
-|---|---:|---:|---:|---:|---:|
-| Decode, ~600-token story | **60.2** tok/s | 43.5 | 34.1 | 33.4 | 38.3 |
-| Chat thinking on / off | 47.0 / 48.7 | 34.7 / 35.7 | 28.5 / 29.5 | 25.2 / 26.2 | 29.8 / 31.0 |
-| Prompt ~2K tokens | **427** tok/s | 311 | 250 | 228 | 234 |
-| Prompt ~34K tokens | **416** tok/s | 300 | 240 | — | 225 |
-| Experts on the card | 5,907 (11.7 GiB) | 5,825 (11.4 GiB) | 5,830 (11.3 GiB) | 5,640 (11.3 GiB) | 5,670 |
-| VRAM / RAM / engine RSS | 16.3 GB / 12.9 GiB / 8.6 GiB | 16.3 / 13.5 / 9.4 | 16.3 / 14.2 / 10.0 | 16.3 / 14.2 / 10.0 | 16.3 / 13.7 / 9.5 |
+| | Stock | Stock + drafter | Titus T=2 | T=2 + drafter | Titus T=3 | T=3 + drafter |
+|---|---:|---:|---:|---:|---:|---:|
+| Decode, prose (tok/s) | **54.3** | 53.1 | 39.1 | 37.1 | 31.7 | 30.4 |
+| Decode, code (tok/s) | 44.4 | 41.8 | 33.0 | **38.4** | 27.4 | **34.1** |
+| Prompt, 2.5K tokens (tok/s) | **415** | 391 | 304 | 281 | 249 | 231 |
+| Prompt, 36K tokens (tok/s) | **412** | 388 | 301 | 279 | 244 | 227 |
+| Drafts accepted, prose / code | not drafting | not drafting | - | 54% / 87% | - | 52% / 87% |
+| Experts on the card (of 10,240) | 5,889 (11.7 GiB) | 5,462 (11.0 GiB) | 5,807 (11.4 GiB) | 5,092 (10.2 GiB) | 5,811 (11.2 GiB) | 5,091 (10.0 GiB) |
+| `--vram-reserve` | default (640) | 1400 | default | default | default | default |
+| VRAM used / RAM used | 15.5 GiB / 12.0 GiB | 15.9 / 12.8 | 15.5 / 12.8 | 15.5 / 14.0 | 15.5 / 13.5 | 15.5 / 14.6 |
 
-Decode scales with the layer count (40 layers stock, 56 at T=2, 72 at T=3, about half the experts in RAM): T=2 runs at
-72% of stock, T=3 at 57%. Titus's T=2 is 14% faster than Strata's own Loop at T=2 (no LoRA or coda work). Weighting the
-core layers' experts for the card is worth about 2% decode and 9% prompt at T=3.
+What the numbers say:
+
+- **The loop:** decode follows the layer count (40 layer runs per token stock, 56 at T=2, 72 at T=3, with a bit more
+  than half of the experts on the card): T=2 runs at 72-74% of stock, T=3 at 58-62%; prompts at 73% and 60%.
+- **The drafter under the loop is exact and helps where its drafts are good.** Code: +16% at T=2, +24% at T=3
+  (87% of drafts accepted). Prose: 4-5% slower (52-54% accepted), because a verify window costs more than one token
+  and too few drafts survive. Thinking text drafts well: on eight short thinking-on questions the engine's own test
+  (`--prompts ... --gen 400`, T=3, same card) went from 29.0 to 39.3 tok/s (+36%; 88% of first and 72% of second
+  drafts accepted), and on the twelve mixed prompts of the exactness check from 28.2 to 33.9 (+20%).
+- **What the drafter costs:** 1.2 GiB of VRAM at 128K context (weights 203 MiB, its experts 254 MiB, scratch and KV
+  641 MiB, 131 MiB of embedding rows), so on this 16 GB card about 720 fewer of the model's experts are on the card.
+  That is the reason prompts are 7-8% slower with it. A card with room for every expert next to the drafter does not
+  pay this.
+- **No reserve change under the loop.** On a looped start the drafter is allocated before the experts are placed, so
+  the default reserve works. Without a loop the upstream order is unchanged (the drafter comes out of the reserve),
+  and at 128K context the stock start needs `--vram-reserve 1400` on this card; 1300 and less end in
+  `MTP init: ... out of memory`.
+- **Stock + drafter on AMD does not draft** in `--serve`: the stock path drafts only through CUDA-graph verify
+  windows, which are off by default on HIP, so the column above shows only the drafter's memory cost. With
+  `STRATA_Q4_GRAPH=1` the stock path does draft on this card (code 52.3 tok/s, prose 52.2, prompts as in that
+  column); that is upstream's graph path, and its output was not checked for exactness here. The drafter under a loop
+  needs no graphs.
+
+Earlier comparisons on the same card (2026-12-04, with a desktop session on it, not re-measured): weighting the
+core layers' experts for the card (`--loop-expert-weight`, default T) was worth about 2% decode and 9% prompt at T=3,
+and Titus's T=2 was 14% faster than Strata's own Loop at T=2 (no LoRA or coda work).
 
 ## Quality
 
