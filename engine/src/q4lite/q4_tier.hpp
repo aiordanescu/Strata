@@ -15,7 +15,9 @@ namespace strata::q4lite {
 
 // The (layer, expert) pairs k = il * n_exp + eid, hottest first.  Source: Section 1 `sq.expert_profile_strp` (activation counts) when it parses, else `sq.rank_map`
 // (per layer: the experts in rank order, ranks interleaved over layers), else expert id order.  `how` says which one was used.
-bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string& how);
+// weight_lo / weight_hi / weight: the scores of the layers [weight_lo, weight_hi) are multiplied by `weight` before ranking (the Loop runs its core layers
+// T times per token, so their experts are read T times as often: --loop-expert-weight, default T while a loop adapter is loaded).  1 = the file's order.
+bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string& how, int weight_lo = 0, int weight_hi = 0, float weight = 1.0f);
 
 // Free device memory in bytes as the budget code should see it (q4_tier.cu).  Discrete cards: cudaMemGetInfo.  Integrated GPUs (cudaDevAttrIntegrated, GB10 / Strix / Apple-style
 // unified memory) share the system RAM and cudaMemGetInfo counts the page cache as used: there it is /proc/meminfo MemAvailable minus 6 GiB for the OS (Linux).

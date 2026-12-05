@@ -76,6 +76,8 @@ public:
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool loop_loaded() const;
+    // the loaded adapter's core layers [lo, hi) and passes T (false: no loop)
+    bool loop_core(int& lo, int& hi, int& passes) const;
     int pos() const { return pos_; }
     // ---- batch slots (--parallel N = opt.slots): every slot is an independent sequence with its own position, GDN / KV state, PLE context and decode graphs.  Everything above (forward, reset,
     // pos, the speculative windows ...) works on the CURRENT slot (select_slot); with one slot nothing changes.  MTP speculation is for slot 0 only.  reset() empties the current slot.

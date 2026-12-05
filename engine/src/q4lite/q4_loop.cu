@@ -1,12 +1,16 @@
 // src/q4lite/q4_loop.cu - see q4_loop.hpp.  Self-contained: a safetensors reader (BF16 -> fp32), the weights on the device and five small kernels.
 #include "q4_loop.hpp"
 
+#include "strata/ling32/ling32_json.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
+#include <sstream>
 
 namespace strata::q4lite {
 namespace {
@@ -160,6 +164,95 @@ __global__ void k_mix_add(const float* __restrict__ tmp, const float* __restrict
     h[static_cast<size_t>(t) * hd + j] += g[j] * acc;
 }
 
+// ---- v3 (alesha-v3 / Titus) kernels, from Talus's loop_adapter.cu
+constexpr int kTok = 8;   // rows per block: every weight row is read once per 8 tokens
+
+// out[t, c, :] = x[t, c, :] * rsqrt(mean(x^2) + eps) * w[c, :]     grid (hc, N)
+__global__ void k_gnorm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out, int D, int hc, float eps) {
+    __shared__ float sm[8];
+    const size_t base = (static_cast<size_t>(blockIdx.y) * hc + blockIdx.x) * D;
+    const float* wr = w + static_cast<size_t>(blockIdx.x) * D;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) { const float v = x[base + i]; s += v * v; }
+    s = block_sum(s, sm);
+    const float inv = rsqrtf(s / static_cast<float>(D) + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) out[base + i] = x[base + i] * inv * wr[i];
+}
+
+// tmp[t, r] = sum_k x[t, k] * A[r, k] (+ sum_k x2[t, k] * A[r, in + k] when x2: the entry's [ns | na] input)     grid (rank, ceil(N / kTok))
+__global__ void k_proj_a_tile(const float* __restrict__ x, const float* __restrict__ x2, const float* __restrict__ a, int a_ld, float* __restrict__ tmp, int in, int rank, int N) {
+    __shared__ float sm[8];
+    const int r = blockIdx.x, t0 = blockIdx.y * kTok, nt = min(kTok, N - t0);
+    const float* ar = a + static_cast<size_t>(r) * a_ld;
+    float acc[kTok];
+#pragma unroll
+    for (int i = 0; i < kTok; ++i) acc[i] = 0.0f;
+    for (int k = threadIdx.x; k < in; k += blockDim.x) {
+        const float av = ar[k], av2 = x2 ? ar[in + k] : 0.0f;
+#pragma unroll
+        for (int i = 0; i < kTok; ++i)
+            if (i < nt) {
+                const size_t o = static_cast<size_t>(t0 + i) * in + k;
+                acc[i] += x[o] * av + (x2 ? x2[o] * av2 : 0.0f);
+            }
+    }
+#pragma unroll
+    for (int i = 0; i < kTok; ++i) {
+        const float v = block_sum(acc[i], sm);   // uniform control flow: every thread calls it
+        if (threadIdx.x == 0 && i < nt) tmp[static_cast<size_t>(t0 + i) * rank + r] = v;
+    }
+}
+
+// d[t, j] = sum_r tmp[t, r] * B[j, r]     grid (ceil(out / 256), ceil(N / kTok))
+__global__ void k_proj_b_tile(const float* __restrict__ tmp, const float* __restrict__ b, float* __restrict__ d, int out, int rank, int N) {
+    __shared__ float st[kTok * kMaxRank];
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * kTok, nt = min(kTok, N - t0);
+    for (int i = threadIdx.x; i < nt * rank; i += blockDim.x) st[i] = tmp[static_cast<size_t>(t0) * rank + i];
+    __syncthreads();
+    if (j >= out) return;
+    const float* br = b + static_cast<size_t>(j) * rank;
+    float acc[kTok];
+#pragma unroll
+    for (int i = 0; i < kTok; ++i) acc[i] = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        const float bv = br[r];
+#pragma unroll
+        for (int i = 0; i < kTok; ++i) acc[i] += st[i * rank + r] * bv;
+    }
+    for (int i = 0; i < nt; ++i) d[static_cast<size_t>(t0 + i) * out + j] = acc[i];
+}
+
+// one block per (stream, token):  ENTRY: out = b + g1 * (ns * sh - b) + g2 * d * ds;  MIXER: out = b + g1 * b + g2 * d * ds
+//   b = the anchor (entry) or h (mixer);  sh = rms(b) [/ rms(ns) when s_hat_rms];  ds = rms(b) / rms(d) when delta_rms, else 1.
+// `out` may alias `base` (each thread rewrites only what it read).     grid (hc, N)
+template <bool ENTRY>
+__global__ void k_stream_combine(const float* base, const float* __restrict__ ns, const float* __restrict__ d, const float* __restrict__ g1, const float* __restrict__ g2,
+                                 float* out, int D, int hc, int s_hat_rms, int delta_rms, float eps) {
+    __shared__ float sm[8];
+    const int c = blockIdx.x;
+    const size_t off = (static_cast<size_t>(blockIdx.y) * hc + c) * D;
+    float sb = 0.0f, sn = 0.0f, sd = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float bv = base[off + i], dv = d[off + i];
+        sb += bv * bv;
+        sd += dv * dv;
+        if (ENTRY) { const float nv = ns[off + i]; sn += nv * nv; }
+    }
+    sb = block_sum(sb, sm);
+    sd = block_sum(sd, sm);
+    if (ENTRY) sn = block_sum(sn, sm);
+    const float rb = sqrtf(sb / static_cast<float>(D) + eps);
+    const float sh = ENTRY ? (s_hat_rms ? rb / sqrtf(sn / static_cast<float>(D) + eps) : rb) : 0.0f;
+    const float ds = delta_rms ? rb / sqrtf(sd / static_cast<float>(D) + eps) : 1.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const size_t idx = off + i;
+        const int j = c * D + i;
+        const float bv = base[idx];
+        if (ENTRY) out[idx] = bv + g1[j] * (ns[idx] * sh - bv) + g2[j] * d[idx] * ds;
+        else out[idx] = bv + g1[j] * bv + g2[j] * d[idx] * ds;
+    }
+}
+
 }  // namespace
 
 float* LoopAdapter::up(const std::vector<float>& v, std::string& err) {
@@ -177,20 +270,25 @@ void LoopAdapter::destroy() {
     core_.clear();
     coda_.clear();
     cd_.clear();
-    d_ns_ = d_tmp_ = d_flag_ = nullptr;
+    d_ns_ = d_tmp_ = d_flag_ = d_na_ = nullptr;
     passes_ = 0;
+    v3_ = s_hat_rms_ = delta_rms_ = false;
+    ent3_ = Entry3{};
+    mix3_.clear();
 }
 
 bool LoopAdapter::load(const std::string& path, const std::string& coda, int passes, int D, int hc, int n_layers, int max_tokens, int device, std::string& err) {
     destroy();
-    if (passes < 2 || passes > 3) { err = "loop: --loop must be 2 or 3 (the file holds core_lora.pass_1 and pass_2)"; return false; }
-    if (coda != "universal" && coda != "compact") { err = "loop: --loop-coda must be universal or compact"; return false; }
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "loop: cannot open " + path; return false; }
     std::map<std::string, TInfo> T;
     std::map<std::string, std::string> meta;
     uint64_t data0 = 0;
     if (!read_header(f, T, meta, data0, err)) return false;
+    if ((meta.count("format") && meta["format"] == "alesha-v3") || T.count("workspace_entry.entry_a"))
+        return load_v3(path, f, &T, data0, passes, D, hc, n_layers, max_tokens, device, err);
+    if (passes < 2 || passes > 3) { err = "loop: --loop must be 2 or 3 (the file holds core_lora.pass_1 and pass_2)"; return false; }
+    if (coda != "universal" && coda != "compact") { err = "loop: --loop-coda must be universal or compact"; return false; }
     if (meta.count("format") == 0 || meta["format"] != "strata_dual_coda_loop_v1") { err = "loop: " + path + " is not a strata_dual_coda_loop_v1 file"; return false; }
     int c0 = 0, c1 = 0, d0 = 0, d1 = 0;
     if (std::sscanf(meta["core_layers"].c_str(), "%d..%d", &c0, &c1) != 2 || std::sscanf(meta["coda_layers"].c_str(), "%d..%d", &d0, &d1) != 2 || d0 != c1 + 1) {
@@ -270,7 +368,209 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     return true;
 }
 
+
+// ---- the v3 format (alesha-v3 / Titus): see q4_loop.hpp
+bool LoopAdapter::load_v3(const std::string& path, std::ifstream& f, const void* tensors, uint64_t data0, int passes, int D, int hc, int n_layers, int max_tokens, int device,
+                          std::string& err) {
+    const auto& T = *static_cast<const std::map<std::string, TInfo>*>(tensors);
+    if (passes < 2 || passes > 8) { err = "loop: --loop-passes must be 2 .. 8 for a v3 adapter"; return false; }
+    const int hd = hc * D;
+    // the sidecar <stem>.json (loopedqwen-next / alesha v3 exports): loop_config holds the forms; without it alesha's v3 defaults
+    int c0 = 12, c1 = 28, t_max = -1, hc_cfg = hc, d_cfg = D;
+    bool per_pass = true;
+    std::string mode = "gated_workspace", s_hat = "mul_ref_rms", mixer_src = "core_exit";
+    double cd_omega = 0.0;
+    std::vector<int> mixer_layers;
+    std::string side = path;
+    {
+        const size_t dot = side.rfind('.');
+        side = (dot == std::string::npos ? side : side.substr(0, dot)) + ".json";
+        std::ifstream sj(side);
+        if (sj) {
+            std::stringstream ss;
+            ss << sj.rdbuf();
+            try {
+                const ling32::json::JVal root = ling32::json::json_parse(ss.str());
+                const ling32::json::JVal* lc = root.get("loop_config");
+                auto find = [&](const char* k) -> const ling32::json::JVal* {
+                    if (lc) if (const auto* v = lc->get(k)) return v;
+                    return root.get(k);
+                };
+                using J = ling32::json::JVal;
+                if (const J* v = root.get("version"); v && v->t == J::Num && v->i() != 3) { err = "loop: " + side + ": version " + std::to_string(v->i()) + ", only 3 is supported"; return false; }
+                if (const J* v = find("mode"); v && v->t == J::Str) mode = v->s;
+                if (const J* v = find("core_start"); v && v->t == J::Num) c0 = static_cast<int>(v->i());
+                if (const J* v = find("core_end"); v && v->t == J::Num) c1 = static_cast<int>(v->i());
+                if (const J* v = find("hc_count"); v && v->t == J::Num) hc_cfg = static_cast<int>(v->i());
+                if (const J* v = find("hidden_size"); v && v->t == J::Num) d_cfg = static_cast<int>(v->i());
+                if (const J* v = find("per_pass_conditioning"); v && v->t == J::Bool) per_pass = v->b;
+                if (const J* v = find("s_hat_mode"); v && v->t == J::Str) s_hat = v->s;
+                if (const J* v = find("delta_rms_match"); v && v->t == J::Bool) delta_rms_ = v->b;
+                if (const J* v = find("mixer_source"); v && v->t == J::Str) mixer_src = v->s;
+                if (const J* v = find("loop_cd_omega"); v && v->t == J::Num) cd_omega = v->f();
+                if (const J* v = find("mixer_layers"); v && v->t == J::Arr) for (const J& e : v->a) mixer_layers.push_back(static_cast<int>(e.i()));
+                const J* tm = root.get("T_max");
+                if (!tm) tm = root.get("t_max");
+                if (!tm && lc) tm = lc->get("t_max");
+                if (tm && tm->t == J::Num) t_max = static_cast<int>(tm->i());
+            } catch (const std::exception& e) { err = "loop: " + side + ": " + e.what(); return false; }
+        } else side.clear();
+    }
+    if (mode != "gated_workspace") { err = "loop: v3 mode '" + mode + "' is not supported (gated_workspace only)"; return false; }
+    if (s_hat != "rms_match" && s_hat != "mul_ref_rms") { err = "loop: unknown s_hat_mode '" + s_hat + "'"; return false; }
+    if (mixer_src != "core_exit") { err = "loop: mixer_source '" + mixer_src + "' is not supported (core_exit only)"; return false; }
+    if (cd_omega != 0.0) { err = "loop: LoopCD (loop_cd_omega != 0) is not ported to strata-q4-lite"; return false; }
+    if (hc_cfg != hc || d_cfg != D) { err = "loop: the adapter is for hc " + std::to_string(hc_cfg) + " x " + std::to_string(d_cfg) + ", the model has " + std::to_string(hc) + " x " + std::to_string(D); return false; }
+    if (c0 < 1 || c1 <= c0 || c1 > n_layers) { err = "loop: core range [" + std::to_string(c0) + ", " + std::to_string(c1) + ") does not fit " + std::to_string(n_layers) + " layers"; return false; }
+    s_hat_rms_ = s_hat == "rms_match";
+    core_start_ = c0; core_end_ = c1; coda_n_ = 0;
+    passes_ = passes; D_ = D; hc_ = hc; n_layers_ = n_layers; max_tokens_ = max_tokens; device_ = device;
+    v3_ = true;
+    LP_CK(cudaSetDevice(device), err);
+    std::set<std::string> seen;
+    auto read = [&](const std::string& name, std::vector<float>& out, int64_t want = -1, std::vector<int64_t>* shape = nullptr) -> bool {
+        auto it = T.find(name);
+        if (it == T.end()) { err = "loop: missing tensor " + name; return false; }
+        const TInfo& t = it->second;
+        uint64_t n = 1;
+        for (int64_t d : t.shape) n *= static_cast<uint64_t>(d);
+        const int es = t.dtype == "F32" ? 4 : t.dtype == "BF16" ? 2 : 0;
+        if (!es || t.b - t.a != n * es) { err = "loop: tensor " + name + " is not F32 / BF16 of its shape"; return false; }
+        if (want >= 0 && static_cast<int64_t>(n) != want) { err = "loop: tensor " + name + " has " + std::to_string(n) + " values, expected " + std::to_string(want); return false; }
+        f.clear();
+        f.seekg(static_cast<std::streamoff>(data0 + t.a));
+        out.resize(n);
+        if (es == 4) f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n * 4));
+        else {
+            std::vector<uint16_t> raw(n);
+            f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(n * 2));
+            for (uint64_t i = 0; i < n; ++i) { const uint32_t w = static_cast<uint32_t>(raw[i]) << 16; std::memcpy(&out[i], &w, 4); }
+        }
+        if (!f) { err = "loop: truncated data for " + name; return false; }
+        if (shape) *shape = t.shape;
+        seen.insert(name);
+        return true;
+    };
+    const int max_slot = t_max >= 2 ? t_max - 2 : -1;
+    auto slot = [&](int idx, int n) { int cap = n - 1; if (max_slot >= 0) cap = std::min(cap, max_slot); return std::max(0, std::min(idx, cap)); };
+    // base + pass[p - 1] + rem[T - 1 - p] for extra pass p (per-pass conditioning), through tanh when asked
+    auto fold = [&](const std::vector<float>& base, const std::string& pn, const std::string& rn, int p, bool th, std::vector<float>& out) -> bool {
+        out = base;
+        if (per_pass && T.count(pn) && T.count(rn)) {
+            std::vector<float> vp, vr;
+            std::vector<int64_t> sp, sr;
+            if (!read(pn, vp, -1, &sp) || !read(rn, vr, -1, &sr)) return false;
+            if (sp.size() != 2 || sr.size() != 2 || sp[1] != hd || sr[1] != hd) { err = "loop: bad shapes for " + pn + " / " + rn; return false; }
+            const int pi = slot(p - 1, static_cast<int>(sp[0])), ri = slot(passes - 1 - p, static_cast<int>(sr[0]));
+            for (int j = 0; j < hd; ++j) out[j] += vp[static_cast<size_t>(pi) * hd + j] + vr[static_cast<size_t>(ri) * hd + j];
+        }
+        if (th) for (float& v : out) v = std::tanh(v);
+        return true;
+    };
+    // 1. the workspace entry
+    {
+        std::vector<float> ns, na, a, b, gsb, gmb;
+        std::vector<int64_t> sa, sb;
+        if (!read("workspace_entry.norm_s.weight", ns, hd) || !read("workspace_entry.norm_a.weight", na, hd) || !read("workspace_entry.entry_a", a, -1, &sa) ||
+            !read("workspace_entry.entry_b", b, -1, &sb) || !read("workspace_entry.g_state_base", gsb, hd) || !read("workspace_entry.g_mix_base", gmb, hd)) return false;
+        if (sa.size() != 2 || sb.size() != 2 || sa[1] != 2 * hd || sb[0] != hd || sb[1] != sa[0] || sa[0] < 1 || sa[0] > kMaxRank) { err = "loop: workspace_entry shapes do not match hc*D " + std::to_string(hd); return false; }
+        rank_entry_ = static_cast<int>(sa[0]);
+        if (!(ent3_.norm_s = up(ns, err)) || !(ent3_.norm_a = up(na, err)) || !(ent3_.a = up(a, err)) || !(ent3_.b = up(b, err))) return false;
+        for (int p = 1; p < passes; ++p) {
+            std::vector<float> gs, gm;
+            if (!fold(gsb, "workspace_entry.g_state_pass", "workspace_entry.g_state_rem", p, true, gs) ||
+                !fold(gmb, "workspace_entry.g_mix_pass", "workspace_entry.g_mix_rem", p, delta_rms_, gm)) return false;
+            ent3_.gs.push_back(up(gs, err));
+            ent3_.gm.push_back(up(gm, err));
+            if (!ent3_.gs.back() || !ent3_.gm.back()) return false;
+        }
+    }
+    // 2. the cross-pass mixers (core_steps.<i>.mixer.*, i = layer - core_start)
+    const int core_len = core_end_ - core_start_;
+    mix3_.assign(core_len, Mix3{});
+    int n_mix = 0;
+    std::vector<int> have_mix;
+    for (int i = 0; i < core_len; ++i) {
+        const std::string px = "core_steps." + std::to_string(i) + ".mixer.";
+        if (!T.count(px + "norm.weight")) continue;
+        std::vector<float> nw, a, b, gm, dk;
+        std::vector<int64_t> sa, sb;
+        if (!read(px + "norm.weight", nw, hd) || !read(px + "mix_a", a, -1, &sa) || !read(px + "mix_b", b, -1, &sb) || !read(px + "gamma", gm, hd) || !read(px + "delta_kappa", dk, hd)) return false;
+        if (sa.size() != 2 || sb.size() != 2 || sa[1] != hd || sb[0] != hd || sb[1] != sa[0] || sa[0] < 1 || sa[0] > kMaxRank) { err = "loop: the mixer of core step " + std::to_string(i) + " does not match hc*D"; return false; }
+        if (n_mix && sa[0] != rank_mix_) { err = "loop: the mixers' ranks differ"; return false; }
+        rank_mix_ = static_cast<int>(sa[0]);
+        Mix3& m = mix3_[i];
+        if (!(m.norm = up(nw, err)) || !(m.a = up(a, err)) || !(m.b = up(b, err))) return false;
+        for (int p = 1; p < passes; ++p) {
+            std::vector<float> g, d;
+            if (!fold(gm, px + "gamma_pass", px + "gamma_rem", p, delta_rms_, g) || !fold(dk, px + "dkappa_pass", px + "dkappa_rem", p, delta_rms_, d)) return false;
+            m.g.push_back(up(g, err));
+            m.dk.push_back(up(d, err));
+            if (!m.g.back() || !m.dk.back()) return false;
+        }
+        ++n_mix;
+        have_mix.push_back(core_start_ + i);
+    }
+    if (!mixer_layers.empty()) {
+        std::vector<int> want = mixer_layers;
+        std::sort(want.begin(), want.end());
+        if (want != have_mix) { err = "loop: the sidecar's mixer_layers do not match the checkpoint's core_steps.*.mixer tensors"; return false; }
+    }
+    // 3. the LoRAs (core per pass, coda): q4-lite has no projection-level LoRA hooks, so every B must be zero (then the LoRA is a no-op)
+    int zero_loras = 0;
+    auto ends = [](const std::string& n, const char* x) { const size_t k = std::strlen(x); return n.size() > k && n.compare(n.size() - k, k, x) == 0; };
+    for (const auto& kv : T) {
+        const std::string& n = kv.first;
+        if (seen.count(n) || !(ends(n, ".lora_a") || ends(n, ".lora_b") || ends(n, ".pass_delta") || ends(n, ".rem_delta"))) continue;
+        std::vector<float> v;
+        if (!read(n, v)) return false;
+        if (ends(n, ".lora_b")) {
+            for (float x : v)
+                if (x != 0.0f) { err = "loop: " + n + " is not zero: this adapter has trained LoRAs, which strata-q4-lite cannot run (entry + mixer adapters only)"; return false; }
+            ++zero_loras;
+        }
+    }
+    std::vector<std::string> unread;
+    for (const auto& kv : T) if (!seen.count(kv.first)) unread.push_back(kv.first);
+    if (!unread.empty()) { err = "loop: " + std::to_string(unread.size()) + " adapter tensors not understood, e.g. " + unread[0]; return false; }
+    // scratch: ns, na / delta [max_tokens, hc*D], tmp [max_tokens, kMaxRank]
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_ns_), static_cast<size_t>(max_tokens) * hd * sizeof(float)), err);
+    allocs_.push_back(d_ns_);
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_na_), static_cast<size_t>(max_tokens) * hd * sizeof(float)), err);
+    allocs_.push_back(d_na_);
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_tmp_), static_cast<size_t>(max_tokens) * kMaxRank * sizeof(float)), err);
+    allocs_.push_back(d_tmp_);
+    std::string ml;
+    for (int l : have_mix) ml += (ml.empty() ? "" : ",") + std::to_string(l);
+    char b[400];
+    std::snprintf(b, sizeof b, "loop v3 T=%d core=[%d,%d) entry rank %d, mixers at %s (rank %d), t_max=%d s_hat=%s delta_rms=%d, %d all-zero LoRAs skipped, %zu tensors read, 0 unread%s%s",
+                  passes, core_start_, core_end_, rank_entry_, ml.empty() ? "none" : ml.c_str(), rank_mix_, t_max, s_hat.c_str(), delta_rms_ ? 1 : 0, zero_loras, seen.size(),
+                  side.empty() ? "" : ", sidecar ", side.empty() ? "" : side.substr(side.rfind('/') + 1).c_str());
+    summary_ = b;
+    return true;
+}
+
+void LoopAdapter::entry3(int pass, const float* anchor, const float* mprev, float* h, int N, cudaStream_t s) {
+    const int hd = hc_ * D_, pi = pass - 1;
+    k_gnorm<<<dim3(hc_, N), kTG, 0, s>>>(mprev, ent3_.norm_s, d_ns_, D_, hc_, 1e-6f);
+    k_gnorm<<<dim3(hc_, N), kTG, 0, s>>>(anchor, ent3_.norm_a, d_na_, D_, hc_, 1e-6f);
+    k_proj_a_tile<<<dim3(rank_entry_, (N + kTok - 1) / kTok), kTG, 0, s>>>(d_ns_, d_na_, ent3_.a, 2 * hd, d_tmp_, hd, rank_entry_, N);
+    k_proj_b_tile<<<dim3((hd + 255) / 256, (N + kTok - 1) / kTok), 256, 0, s>>>(d_tmp_, ent3_.b, d_na_, hd, rank_entry_, N);   // the normed anchor is consumed: d_na_ = delta
+    k_stream_combine<true><<<dim3(hc_, N), kTG, 0, s>>>(anchor, d_ns_, d_na_, ent3_.gs[pi], ent3_.gm[pi], h, D_, hc_, s_hat_rms_ ? 1 : 0, delta_rms_ ? 1 : 0, 1e-6f);
+}
+
+void LoopAdapter::mixer3(int il, int pass, float* h, const float* mprev, int N, cudaStream_t s) {
+    const Mix3& m = mix3_[il - core_start_];
+    if (!m.a) return;
+    const int hd = hc_ * D_, pi = pass - 1;
+    k_gnorm<<<dim3(hc_, N), kTG, 0, s>>>(mprev, m.norm, d_ns_, D_, hc_, 1e-6f);
+    k_proj_a_tile<<<dim3(rank_mix_, (N + kTok - 1) / kTok), kTG, 0, s>>>(d_ns_, nullptr, m.a, hd, d_tmp_, hd, rank_mix_, N);
+    k_proj_b_tile<<<dim3((hd + 255) / 256, (N + kTok - 1) / kTok), 256, 0, s>>>(d_tmp_, m.b, d_na_, hd, rank_mix_, N);
+    k_stream_combine<false><<<dim3(hc_, N), kTG, 0, s>>>(h, nullptr, d_na_, m.dk[pi], m.g[pi], h, D_, hc_, 0, delta_rms_ ? 1 : 0, 1e-6f);
+}
+
 void LoopAdapter::set_flags(const int* ids, int N, int pos0, cudaStream_t s) {
+    if (v3_) return;
     if (pos0 == 0 || pos0 <= close_pos_) close_pos_ = INT64_MAX;   // a new sequence, or a rewind to / before the first </think>
     for (int t = 0; t < N; ++t) {
         if (close_pos_ == INT64_MAX && ids[t] == kThinkEnd) close_pos_ = static_cast<int64_t>(pos0) + t;
@@ -290,6 +590,7 @@ void LoopAdapter::mixer(int il, float* h, const float* mprev, int N, cudaStream_
 }
 
 void LoopAdapter::lora_add(int kind, int pass, int il, const float* x, float* y, int N, cudaStream_t s) {
+    if (v3_) return;   // v3: only all-zero LoRAs are accepted (load_v3)
     const Lora* l = nullptr;
     float cd = 1.0f;
     bool coda = false;

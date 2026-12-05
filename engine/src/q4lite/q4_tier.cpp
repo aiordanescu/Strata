@@ -58,7 +58,7 @@ std::string describe_profile(const Q4File& f) {
 
 namespace {
 // `sq.expert_profile_strp`: "STRP", u32 count, then count records of 16 bytes: u16 layer, u16 expert, f32 p_hit, f32 p_hit_per_byte (= p_hit / slab bytes, the sort key), u32 slab bytes.
-bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
+bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order, int wlo, int whi, float w) {
     const TensorInfo* t = f.man().find("sq.expert_profile_strp");
     if (!t) return false;
     std::vector<uint8_t> v;
@@ -85,7 +85,7 @@ bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
         const uint32_t k = static_cast<uint32_t>(il) * E + eid;
         if (seen[k] || bytes != f.expert(il, eid).body_bytes) return false;   // a pair twice, or a record that is not about this file's slab
         seen[k] = 1;
-        r[i] = {sc, k, static_cast<uint32_t>(i)};
+        r[i] = {il >= wlo && il < whi ? sc * w : sc, k, static_cast<uint32_t>(i)};
     }
     std::stable_sort(r.begin(), r.end(), [](const Rec& a, const Rec& b) { return a.score > b.score; });
     order.resize(n);
@@ -113,10 +113,15 @@ bool order_from_rank_map(const Q4File& f, std::vector<uint32_t>& order) {
 }
 }  // namespace
 
-bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string& how) {
+bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string& how, int weight_lo, int weight_hi, float weight) {
     const int L = f.cfg().n_layers, E = f.cfg().n_exp;
     const size_t n = static_cast<size_t>(L) * E;
-    if (order_from_strp(f, order)) { how = "STRP profile"; return true; }
+    const bool wt = weight != 1.0f && weight > 0.0f && weight_hi > weight_lo;
+    if (order_from_strp(f, order, weight_lo, weight_hi, wt ? weight : 1.0f)) {
+        how = "STRP profile";
+        if (wt) { char b[96]; std::snprintf(b, sizeof b, " (layers %d..%d x%.2f, --loop-expert-weight)", weight_lo, weight_hi - 1, weight); how += b; }
+        return true;
+    }
     if (order_from_rank_map(f, order)) { how = "rank map (STRP profile unusable)"; return true; }
     order.resize(n);
     std::iota(order.begin(), order.end(), 0u);

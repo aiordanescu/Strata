@@ -586,6 +586,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
+        for (int il = I.loop->core_start(); il < I.loop->core_end(); ++il)
+            if (model.layers[il].ple.present) { err = "loop: core layer " + std::to_string(il) + " has a PLE block, which the extra passes would apply again"; return false; }
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
         I.graphs = false;   // the decode graphs know nothing of the extra passes
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
@@ -776,6 +778,11 @@ void Q4Engine::destroy() {
 
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
+bool Q4Engine::loop_core(int& lo, int& hi, int& passes) const {
+    if (!p_ || !p_->loop) return false;
+    lo = p_->loop->core_start(); hi = p_->loop->core_end(); passes = p_->loop->passes();
+    return true;
+}
 
 void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 
@@ -2169,9 +2176,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         for (int p = 1; p < LA.passes(); ++p) {
             loop_pass = p;
             I.mix->set_pass(p);
-            cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+            if (LA.v3()) LA.entry3(p, I.loop_anchor, I.loop_mprev, I.h, N, s);   // v3 (alesha / Titus): the workspace entry from the anchor and the last core exit
+            else cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
             for (int il = LA.core_start(); il < LA.core_end(); ++il) {
-                LA.mixer(il, I.h, I.loop_mprev, N, s);
+                if (LA.v3()) LA.mixer3(il, p, I.h, I.loop_mprev, N, s);   // only on the layers that have a mixer
+                else LA.mixer(il, I.h, I.loop_mprev, N, s);
                 if (!run_layer(il)) { I.mix->set_pass(0); return false; }
             }
             cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
