@@ -1138,7 +1138,7 @@ Q4Engine::SpecDev Q4Engine::spec_dev() const { return SpecDev{p_->d_ids, p_->d_a
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
 
-bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string& err) {
+bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string& err, std::vector<float>* logits) {
     Impl& I = *p_;
     if (N < 2 || N > 16 || N > opt.max_tokens || N > opt.logits_rows) { err = "forward_spec: N must be 2..16 and within max_tokens / logits_rows"; return false; }
     if (I.spec_open) { err = "forward_spec: the previous window was not committed"; return false; }
@@ -1151,7 +1151,7 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram : 0;
     if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
     I.mix->checkpoint();
-    if (!forward(ids, N, N, nullptr, err, argmax_out)) return false;
+    if (!forward(ids, N, N, logits, err, argmax_out)) return false;
     I.spec_open = true;
     return true;
 }

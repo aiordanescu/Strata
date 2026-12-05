@@ -86,6 +86,7 @@ private:
 // Greedy speculative decoding (K drafts per round, 1 <= K <= 3).  The result is the token sequence plain greedy decoding gives (up to the numerics of a batched
 // verify window).  prompt: ids, P >= 1.  eng and mtp are initialised and empty (eng.reset(), mtp.reset() are called here).
 // graphs: the graph-based cycle (needs the mixers' window graphs for K + 1 tokens), else the eager one (forward_spec / spec_commit / Q4Mtp::step)
+// Under a loop adapter (no CUDA graphs) `graphs` picks the SpecDecoder's host cycle, the one --serve runs; the eager one stays as its reference.
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs = true);
 
 
@@ -108,6 +109,10 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
 // forward, so nothing else may run on the engine in between.  decode() then runs rounds: seq = the history INCLUDING the pending token (emitted, counted in `made`, not yet fed);
 // every produced token goes to seq, to `made` (up to `limit`) and to emit(); emit returning false ends the call (Stopped).  NeedPlain: there is no room for a window (or no window
 // graphs): the caller feeds seq.back() through Q4Engine::forward and goes on one token at a time.
+// While a loop adapter is loaded (Q4Engine::loop_loaded(): CUDA graphs are off, on every backend) the decoder runs the HOST cycle instead of the window graphs: the draft steps through
+// Q4Mtp::step, the verify window through Q4Engine::forward_spec (all core passes in verify mode), the acceptance on the host (the argmax of every row for greedy requests, the window
+// logits for sampling / penalties, same rules as above), Q4Engine::spec_commit (every pass's mixer state slots and KV rows back to the kept prefix) and the refresh of the drafter's rows
+// with the true residuals.  Greedy output is the plain greedy token sequence.
 class SpecDecoder {
 public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
@@ -125,7 +130,10 @@ public:
     const LookupCfg& lookup() const { return lk_; }
     // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
     bool warm(std::string& err);
+    bool host_cycle() const { return eng_.loop_loaded(); }
 private:
+    bool decode_host(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
+                     const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
     Q4Engine& eng_;
     Q4Mtp& mtp_;
     int K_;

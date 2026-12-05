@@ -10,6 +10,8 @@
 //   --info                              print the file's tiers / codes and exit
 //   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
+//   --loop-adapter FILE --loop-passes T --mtp MTP.strata [--loop-mtp on|off]   the drafter under a loop adapter (on by default; off, or STRATA_Q4_LOOP_MTP=0: the drafter is dropped while
+//                                       the loop runs, as before).  STRATA_Q4_LOOP_MTP_FILE=MTP.strata: the drafter file of a looped start whose --mtp did not arrive (a server that filters flags)
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -71,6 +73,7 @@ struct Opts {
     double vision_idle = 0.0;           // --vision-idle S: free the card's copy after S idle seconds (0: keep)
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader (-1: its weights + one 1024-token picture)
     bool features = false;              // --features: one line of what this build can do (the Control asks before it passes --vision)
+    int loop_mtp = -1;                  // --loop-mtp on|off: the MTP drafter while a loop adapter runs (-1: STRATA_Q4_LOOP_MTP, else on)
 #if defined(STRATA_USE_HIP)
     int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
 #else
@@ -216,6 +219,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
+        else if (a == "--loop-mtp") {
+            const std::string v = next();
+            if (v == "on" || v == "1") o.loop_mtp = 1; else if (v == "off" || v == "0") o.loop_mtp = 0;
+            else { std::fprintf(stderr, "--loop-mtp must be on or off\n"); return false; }
+        }
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }
@@ -282,8 +290,20 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    // the MTP drafter of a looped start: on with --mtp unless --loop-mtp off / STRATA_Q4_LOOP_MTP=0.  A server that filters flags takes --mtp out of a looped start:
+    // STRATA_Q4_LOOP_MTP_FILE names the drafter file then (read only when a loop adapter is given and no --mtp arrived).
+    const bool loop_asked = o.loop_passes >= 2 || !o.loop_file.empty();
+    if (o.loop_mtp < 0) {
+        const char* e = std::getenv("STRATA_Q4_LOOP_MTP");
+        if (e && e[0]) { const std::string v = e; o.loop_mtp = (v == "0" || v == "off" || v == "false" || v == "no") ? 0 : 1; }
+    }
+    if (loop_asked && o.mtp.empty() && o.loop_mtp != 0) {
+        const char* e = std::getenv("STRATA_Q4_LOOP_MTP_FILE");
+        if (e && e[0]) o.mtp = e;
+    }
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
+    const uint64_t reserve_given = o.vram_reserve_mb;   // before the drafter's floor: a looped start allocates its drafter before the experts are placed and goes back to this
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
 #if defined(STRATA_USE_HIP)
     // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
@@ -437,11 +457,15 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
     if (el_mode && slots_asked > 1) for (int k = 1; k < slots_asked; ++k) { kv_els.emplace_back(new KvElastic); eo.kv_elastic_more.push_back(kv_els.back().get()); }
     if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
-    if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
+    if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs are off while it runs.  The MTP drafter stays (the host verify cycle, q4_mtp.hpp SpecDecoder) unless --loop-mtp off
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
         std::string tier = man.tier;
         for (char& ch : tier) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs\n"); o.mtp.clear(); }
+        if (!o.mtp.empty() && o.loop_mtp == 0) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs\n"); o.mtp.clear(); }
+        else if (!o.mtp.empty()) {
+            std::fprintf(stderr, "q4lite: --loop: the MTP drafter runs under the Loop (host verify cycle; --loop-mtp off or STRATA_Q4_LOOP_MTP=0 turns it off)\n");
+            o.vram_reserve_mb = reserve_given;   // no window graphs under a loop, and the drafter is allocated BEFORE the experts take the card (below): nothing of it comes out of the reserve
+        }
         eo.loop_passes = o.loop_passes;
         eo.loop_file = o.loop_file;
         eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
@@ -450,6 +474,24 @@ int main(int argc, char** argv) {
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
+    // the MTP drafter.  Stock: loaded after the experts took the card, out of the reserve (as before).  Under a loop adapter: loaded now, before the experts are placed, so that
+    // the placement sees what is really left of the card and the default reserve is enough (the drafter's scratch + KV grow with --max-ctx and the prefill chunk).
+    Q4Mtp mtp;
+    const bool use_mtp = !o.mtp.empty();
+    const bool mtp_first = use_mtp && eng.loop_loaded();
+    auto mtp_start = [&]() -> bool {
+        Q4File mf;
+        if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return false; }
+        if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return false; }
+        if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return false; }
+        mtp.profile = eo.profile;
+        mtp.set_head_rows(o.mtp_vocab);
+        if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return false; }
+        if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return false; }
+        std::printf("%s\n", mtp.report().c_str());
+        return true;
+    };
+    if (mtp_first && !mtp_start()) return 1;
     int lw_lo = 0, lw_hi = 0, lw_T = 1;   // the Loop's core layers run T times per token: their experts rank T x hotter for the card (--loop-expert-weight)
     float lw = 1.0f;
     if (o.loop_expert_weight < 0.0 && std::getenv("STRATA_Q4_LOOP_EXPERT_WEIGHT")) o.loop_expert_weight = std::atof(std::getenv("STRATA_Q4_LOOP_EXPERT_WEIGHT"));   // (a server that filters flags)
@@ -537,19 +579,7 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
-    Q4Mtp mtp;
-    const bool use_mtp = !o.mtp.empty();
-    if (use_mtp) {
-        Q4File mf;
-        if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
-        if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
-        if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
-        mtp.profile = eo.profile;
-        mtp.set_head_rows(o.mtp_vocab);
-        if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
-        if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
-        std::printf("%s\n", mtp.report().c_str());
-    }
+    if (use_mtp && !mtp_first && !mtp_start()) return 1;
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
         if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }

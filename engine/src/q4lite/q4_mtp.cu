@@ -766,6 +766,7 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
     int d1 = 0;
     if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, &d1, err)) return false;
     mtp_pos_ = done + n;
+    if (host_cycle()) { dr_[0] = d1; return true; }   // the other drafts are chained at the start of each round (decode_host)
     if (!mtp_.spec_init(K_, err)) return false;
     return mtp_.spec_prime(eng_.pos(), d1, dr_, err);
 }
@@ -802,10 +803,97 @@ bool SpecDecoder::warm(std::string& err) {
     return true;
 }
 
+// The host cycle (a loop adapter is loaded: no window graphs).  dr_[0] = the first draft of the next window, drafted from the last fed row and seq.back(); the drafter's
+// last_stream() is that row's stream.  One round: draft steps 2..K, the verify window [pending, drafts] with the mixers' checkpoint armed, the acceptance, spec_commit,
+// then the drafter's rows of the kept positions again with the engine's true residuals (which gives the next round's first draft).
+bool SpecDecoder::decode_host(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
+                              const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const int K = K_, V = eng_.vocab();
+    const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
+    end = DecodeEnd::Done;
+    int win[16], am[16], nt[16];
+    std::vector<float> win_lg, copy;
+    std::vector<int> scratch, hist;
+    Dist dist;
+    while (made < limit) {
+        if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
+        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // as in decode()
+        const int q = eng_.pos() - 1;   // the last fed position: dr_[0] was drafted from (R_q, seq.back())
+        const auto t0 = clk::now();
+        for (int j = 1; j < K; ++j)
+            if (!mtp_.step(mtp_.last_stream(), &dr_[j - 1], 1, q + j, &dr_[j], err)) return false;
+        const auto t1 = clk::now();
+        win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
+        for (int j = 0; j < K; ++j) win[1 + j] = dr_[j];
+        int keep = 1, next_tok = -1;
+        if (!sampled) {
+            if (!eng_.forward_spec(win, K + 1, am, err)) return false;
+            while (keep <= K && am[keep - 1] == win[keep]) ++keep;
+            next_tok = am[keep - 1];   // the target's token after the kept rows
+            if (st) {
+                for (int j = 0; j <= std::min(keep - 1, K - 1); ++j) st->tried[j]++;
+                for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
+            }
+        } else {
+            if (!eng_.forward_spec(win, K + 1, nullptr, err, &win_lg)) return false;
+            if (win_lg.size() < static_cast<size_t>(K + 1) * V) { err = "spec: the window logits are missing"; return false; }
+            hist = seq;   // penalties see the tokens up to the row's input
+            for (int j = 0; j < K; ++j) {
+                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                const int d = win[1 + j];
+                if (st) st->tried[j]++;
+                const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+                if (u < dist.prob_of(d)) {
+                    if (st) st->accepted[j]++;
+                    ++keep;
+                    hist.push_back(d);
+                    continue;
+                }
+                next_tok = dist.draw(rng, d);
+                break;
+            }
+            if (next_tok < 0) {
+                make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
+                next_tok = dist.draw(rng);
+            }
+        }
+        if (!eng_.spec_commit(keep, err)) return false;
+        const auto t2 = clk::now();
+        for (int i = 0; i + 1 < keep; ++i) nt[i] = win[i + 1];
+        nt[keep - 1] = next_tok;
+        if (!mtp_.step(eng_.streams_dev(), nt, keep, q + 1, &dr_[0], err)) return false;   // the window's streams are still the engine's: nothing ran since
+        mtp_pos_ = eng_.pos();
+        if (st) {
+            const auto t3 = clk::now();
+            ++st->rounds;
+            st->tokens += keep;
+            st->width_sum += K + 1;
+            ++st->src_rounds[0]; st->src_drafted[0] += K; st->src_accepted[0] += keep - 1;
+            st->verify_ms += ms(t1, t2);
+            st->mtp_ms += ms(t0, t1) + ms(t2, t3);
+        }
+        int produced[17], np = 0;
+        for (int j = 0; j < keep - 1; ++j) produced[np++] = win[1 + j];
+        produced[np++] = next_tok;
+        for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
+        bool stop = false;
+        for (int i = 0; i < np; ++i)
+            if (!stop && made < limit) {
+                ++made;
+                if (!emit(produced[i])) stop = true;
+            }
+        if (stop) { end = DecodeEnd::Stopped; return true; }
+    }
+    return true;
+}
+
 bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
                          const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
     using clk = std::chrono::steady_clock;
     const int K = K_, V = eng_.vocab();
+    if (host_cycle()) return decode_host(seq, made, limit, sp, rng, emit, cancelled, st, end, err);
     const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
@@ -924,7 +1012,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     mtp.reset();
     const int maxt = eng.opt.max_tokens;
     int cur = -1, d[4] = {0, 0, 0, 0}, am[16];
-    if (graphs && eng.window_ok(K + 1)) {
+    if (graphs && (eng.window_ok(K + 1) || eng.loop_loaded())) {   // (a loop adapter: the decoder's host cycle)
         SpecDecoder dec(eng, mtp, K);
         for (int done = 0; done < P;) {
             const int n = std::min(maxt, P - done);
@@ -1013,7 +1101,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
-    if (!eng.window_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
+    if (!eng.window_ok(K + 1) && !eng.loop_loaded()) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();
     st.K = K;
     out.clear();
