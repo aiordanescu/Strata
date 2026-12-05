@@ -10,7 +10,8 @@
 //                          image=<path> is refused with ERR image: the picture reader is not built yet.)
 //   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
-//                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
+//                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> <drafts accepted> <drafts offered> <reused> 0 0
+//                          (the two draft counts: the MTP drafter under a loop adapter, the host cycle of q4_mtp.hpp; 0 0 otherwise)
 //   stdin, any time:       STOP (end the running request at the next token / chunk boundary: DONE ... cancel)     QUIT (or EOF: free the GPU and exit)
 //   errors:                ERR <text>   (a bad request line: the engine stays up; a failed forward: ERR forward: ... and exit 1)
 //
@@ -359,6 +360,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
 
         // ---- decode
+        SpecStats sst;   // the drafts of this request (filled by the host cycle under a loop adapter)
         int made = 0;
         const char* finish = "length";
         const double t1 = now_s();
@@ -386,7 +388,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                       if (in.stop.load()) { finish = "cancel"; return false; }
                                       return true;
                                   },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {
+                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, spec->host_cycle() ? &sst : nullptr, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
@@ -410,7 +412,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
-        proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
+        long d_acc = 0, d_off = 0;
+        for (int j = 0; j < 4; ++j) { d_acc += sst.accepted[j]; d_off += sst.tried[j]; }
+        proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, d_acc, d_off, start);
         (void)t_req;
     }
     return 0;
