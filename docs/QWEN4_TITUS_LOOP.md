@@ -222,7 +222,28 @@ core layers' experts for the card is worth about 2% decode and 9% prompt at T=3.
 
 ## Quality
 
-Quality evidence is Titus's own scorecard (vLLM, 681 problems: stock 75.4 % macro, T=2 76.5 %, **T=3 81.1 %**, 7 wins
-and 0 regressions; on the model card). It was not re-measured here: GSM8K is at its ceiling on this model (79/80 stock
-on the same card), and an AIME 2025 run (stock vs T=3, same seeds, 16K thinking) was stopped after 4 problems per arm
-(all correct in both), which says nothing either way. `bench/` probes used: llm_testing `ryzenpc/strata-qwen4/bench`.
+Titus's own scorecard is the main evidence (vLLM on the FP8 model, 681 problems: stock 75.4 % macro, T=2 76.5 %,
+**T=3 81.1 %**, 7 wins and 0 regressions; on the model card). Two of his suites were re-run on this engine to check
+the port, stock against T=3 on one server (`"loop_passes": 1` and `3` per request, same seeds). RX 6900 XT, Balanced
+pack, 2026-12-05:
+
+| Test | Stock (this engine) | T=3 (this engine) | Titus: stock → T=3 |
+|---|---|---|---|
+| AIME 2025, 30 problems | 25/30 | 24/30 | 26/30 → 27/30 |
+| LiveCodeBench v6, his 60 problems | running | running | 29/60 → 40/60 |
+
+AIME is a tie within noise (one problem won by the loop, two lost; no answer hit the token cap), and both arms sit
+one to three problems under his FP8 numbers, as expected from a 4-bit-class pack. It shows the loop does not break
+the model here; with 30 problems it cannot show a gain, and his own gain on this paper is one problem.
+LiveCodeBench is the test where his adapter gains the most; its numbers go in this table when the run ends. Note
+his "one pass" control, which computes the same thing as stock, scored 24/60 against stock's 29/60, so about five
+problems is sampling noise on that test.
+
+Protocol: AIME 2025 from MathArena/aime_2025, thinking on, temperature 1.0, top_p 0.95, top_k 20, 16K thinking budget.
+LiveCodeBench as in his `scripts/vllm_eval_v4_six_arm.py` (`livecodebench_v6`): the same 60 problems, prompt, reasoning
+effort xhigh, temperature 0.6, top_p 0.95, top_k 20, seed 42 + i, max_tokens 28672, his grader, only answers that end
+with `stop` can pass. One difference: this server keeps room for the answer, so thinking stops at 21,504 of the
+28,672 tokens. Scripts: `tools/qwen4-titus/bench/` (`aime.py`; `lcb_select.py` picks the 60 problems from
+livecodebench/code_generation_lite `test6.jsonl`, `lcb_gen.py` collects answers, `lcb_grade.py` runs them against the
+tests and should be run in a container without network). GSM8K is at its ceiling on this model (79/80 stock) and was
+not used.
