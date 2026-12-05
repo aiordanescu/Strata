@@ -256,7 +256,7 @@ STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelli
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--loop-expert-weight": 1, "--kv": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
 STRATA_SERVE_GATED = ("--kv",)
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.

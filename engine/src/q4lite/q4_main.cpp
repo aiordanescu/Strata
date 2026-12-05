@@ -72,6 +72,7 @@ struct Opts {
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
     int embed_host = -1;                // --embed-host on|off|auto
     std::string expert_order = "strp";  // --expert-order strp|id
+    double loop_expert_weight = -1.0;   // --loop-expert-weight F: the core layers' expert scores x F in the placement order (-1: T while a loop adapter is loaded; 1: off)
     // Q4-ELASTIC (q4_elastic.hpp): experts in a virtual range (the card holds a prefix, the rest is pinned RAM) and KV pools that grow from the coldest experts' chunks
     int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
@@ -122,6 +123,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vram-reserve") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
+        else if (a == "--loop-expert-weight") o.loop_expert_weight = std::atof(next());
         else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
         else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
         else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
@@ -282,6 +284,10 @@ int main(int argc, char** argv) {
     }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    int lw_lo = 0, lw_hi = 0, lw_T = 1;   // the Loop's core layers run T times per token: their experts rank T x hotter for the card (--loop-expert-weight)
+    float lw = 1.0f;
+    if (o.loop_expert_weight < 0.0 && std::getenv("STRATA_Q4_LOOP_EXPERT_WEIGHT")) o.loop_expert_weight = std::atof(std::getenv("STRATA_Q4_LOOP_EXPERT_WEIGHT"));   // (a server that filters flags)
+    if (eng.loop_core(lw_lo, lw_hi, lw_T)) lw = o.loop_expert_weight < 0.0 ? static_cast<float>(lw_T) : static_cast<float>(o.loop_expert_weight);
     ElasticExperts el_experts;
     if (el_mode == 1) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
@@ -297,7 +303,7 @@ int main(int argc, char** argv) {
         }
         if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         std::string how = "expert id order";
-        if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+        if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how, lw_lo, lw_hi, lw)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
         kv_el.set_source(&el_experts);
         if (model.stager) eng.set_graphs(false);   // the SSD tier syncs the stream at every MoE layer
@@ -314,7 +320,7 @@ int main(int argc, char** argv) {
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         plan.vram_frac = o.expert_frac;
         std::string how = "expert id order";
-        if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+        if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how, lw_lo, lw_hi, lw)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);

@@ -64,6 +64,8 @@ public:
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool loop_loaded() const;
+    // the loaded adapter's core layers [lo, hi) and passes T (false: no loop)
+    bool loop_core(int& lo, int& hi, int& passes) const;
     int pos() const { return pos_; }
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
