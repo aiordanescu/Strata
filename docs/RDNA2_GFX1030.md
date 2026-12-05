@@ -1,6 +1,6 @@
 # RDNA2 (gfx1030) patches for Qwen4-35B-A3B on `strata-q4-lite`
 
-Branch `qwen4-titus-loop-rdna2` = `qwen4-titus-loop` + what of
+Branch `qwen4-titus-loop` (merged from `qwen4-titus-loop-rdna2`) includes what of
 [unixyo/strata-rdna2-gfx1030-recipe](https://github.com/unixyo/strata-rdna2-gfx1030-recipe) applies to Qwen4-35B-A3B on
 Strata v0.2.27's `.strata` engine (`strata-q4-lite`). Thanks to **unixyo** for the recipe, the patches and the
 measurements, and to **Vop3p** for the kernel ported here (Strata PR #3381).
@@ -33,6 +33,12 @@ K/V, and only when the variable is `1`; everywhere else, and on CUDA (a stub), n
 
 It is **not bit-identical** (the chunks fold into one running maximum), so it stays **off** by default and the served
 build does not set it.
+
+**Why it stays off (decision 2026-12-04):** the gain is only +2–3% on prompts and nothing on decode. With it on,
+greedy text changes after 20–610 characters. The answers we checked were still right, but nobody has measured whether
+the new order of operations is at least as accurate, especially on long prompts. A 3% gain isn't worth an unverified
+numerics change, so the default stays off. To try it anyway, set `STRATA_PROMPT_ATTN_RDNA2=1` in the engine's
+environment (with `strata serve`, in the service's `Environment=`) and restart; unset it to go back.
 
 Checks on one RX 6900 XT (Balanced pack, PLE Q8_0, int8 KV, 128K context), 2026-12-04:
 
