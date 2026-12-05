@@ -27,12 +27,12 @@
 
 This is [aiordanescu/Strata](https://github.com/aiordanescu/Strata), a fork of
 [Niko1221/Strata](https://github.com/Niko1221/Strata). Branch `qwen4-titus-loop` = Strata **v0.2.27** plus the
-features below (build this one); `main` mirrors upstream. Experimental; run on one RX 6900 XT (gfx1030), compiled for
+features below (build this one; [NVIDIA quickstart](docs/QWEN4_TITUS_LOOP.md#nvidia-quickstart-linux)); `main` mirrors upstream. Experimental; run on one RX 6900 XT (gfx1030), compiled for
 NVIDIA.
 
 | Feature | What it does | Docs | Platforms |
 |---|---|---|---|
-| **Titus's looped Qwen4-35B-A3B on the `.strata` engine** | `strata-q4-lite --loop-adapter ckpt_best_alesha_v3.safetensors --loop-passes 3` runs [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (alesha-v3 format: workspace entry + 4 cross-pass mixers over core layers 12–27, RMS-matched forms) next to Strata's own Loop file. Every tensor read, stock and the T=1 control byte-identical to the release. RX 6900 XT, Balanced: T=3 34 tok/s decode, 240–250 tok/s prompt (stock 60 / 416–427; Strata's own Loop T=2 38 / 225–234) | [docs/QWEN4_TITUS_LOOP.md](docs/QWEN4_TITUS_LOOP.md) | gfx1030 run; CUDA compiled |
+| **Titus's looped Qwen4-35B-A3B on the `.strata` engine** | `strata-q4-lite --loop-adapter ckpt_best_alesha_v3.safetensors --loop-passes 3` runs [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (alesha-v3 format: workspace entry + 4 cross-pass mixers over core layers 12–27, RMS-matched forms) next to Strata's own Loop file. Every tensor read, stock and the T=1 control byte-identical to the release. RX 6900 XT, Balanced: T=3 34 tok/s decode, 240–250 tok/s prompt (stock 60 / 416–427; Strata's own Loop T=2 38 / 225–234) | [docs/QWEN4_TITUS_LOOP.md](docs/QWEN4_TITUS_LOOP.md) · [NVIDIA quickstart](docs/QWEN4_TITUS_LOOP.md#nvidia-quickstart-linux) | gfx1030 run; CUDA compiled |
 | **Loop-aware expert placement** | `--loop-expert-weight F` (default T with a loop loaded): the core layers' experts rank T× hotter for the card, since they run T times per token. +2% decode, +9% prompt at T=3 on a 16 GB card | [docs/QWEN4_TITUS_LOOP.md](docs/QWEN4_TITUS_LOOP.md#use-it) | gfx1030 run; CUDA compiled |
 | **gfx1030 source build recipe** | `tools/qwen4-titus/build_q4lite_gfx1030.sh`: `strata-q4-lite` for RX 6000 from source against the pinned TheRock ROCm 7.13.0a20260515 wheels (no sudo); `check_q4lite_cuda.sh`: compile-only CUDA 12.9 check | [docs/QWEN4_TITUS_LOOP.md](docs/QWEN4_TITUS_LOOP.md#build) | Linux |
 
