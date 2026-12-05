@@ -440,6 +440,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         bool done = false;
         if (opt.prompt_tc && N >= 8)
             done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
+        if (!done && N >= 8) done = K::qsa_prompt_attn_rdna2(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);   // opt-in, gfx103x, INT8 K/V
         if (!done) {
             for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {
                 const int nb = std::min(sc.attn_batch, N - t0);
