@@ -36,7 +36,7 @@ struct EngineOptions {
     int kv_init_cells = 8192;          // cells mapped at start with kv_elastic
     int slots = 1;                     // --parallel N: batch slots (independent sequences with their own state); 1 = the single-request engine as it was
     std::vector<KvElastic*> kv_elastic_more;   // elastic KV: the KvElastic of slots 1..N-1 (kv_elastic is slot 0's), owned by the caller
-    int loop_passes = 0;         // the owner's Loop (q4_loop.hpp): 0 = off (today's code path), 2 / 3 = recurrent core passes; CUDA graphs are off with it
+    int loop_passes = 0;         // the owner's Loop (q4_loop.hpp): 0 = off (today's code path), 2 / 3 = recurrent core passes; CUDA graphs are off with it (the MTP drafter then uses forward_spec / spec_commit)
     std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
     std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
     int loop_core_start = 12, loop_core_end = 28;   // set from the file when it is loaded (the mixers' extra state slots follow it)
@@ -105,6 +105,9 @@ public:
     // the first n_keep tokens (1 <= n_keep <= N): the GDN / attention mixers are rolled back to that prefix (Mixers::rollback), the PLE conv history and the PLE context
     // (the last two tokens) are restored from the snapshot taken before the window and replayed for the kept tokens, pos() = start + n_keep.  A window not followed by
     // spec_commit must not be followed by anything else.
+    // forward_spec_logits: also the N x V logits of the window rows (the host-accept / sampling cycle; argmax_out may then be null).
+    // Under a loop adapter the window runs every core pass in verify mode and spec_commit covers every pass's state slots: this is the drafter's cycle while a loop is loaded
+    // (no CUDA graphs are needed), with the loop on or bypassed (set_loop_bypass).
     bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err);
     bool forward_spec_logits(const int* ids, int N, std::vector<float>* logits, int* argmax_out, std::string& err);
     bool spec_commit(int n_keep, std::string& err);

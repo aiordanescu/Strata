@@ -4,6 +4,8 @@
 // Speculative verify (checkpoint / rollback): after checkpoint() the next forward of N <= 16 tokens runs every GDN layer in verify mode (outputs only, the recurrent
 // state and the conv history are NOT written; the inputs are kept) and every attention layer with an undo record for the indexer's raw tail.  rollback(pos0, n_keep)
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
+// Under the owner's Loop every pass's state slot (il + pass * n_layers) has its own verify buffer and pending flag: a window that ran T core passes is committed slot by
+// slot, and a bypassed window (the stock single pass) leaves the extra slots alone.  This is what the MTP drafter runs on while a loop adapter is loaded.
 #include "q4_attn.hpp"
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
