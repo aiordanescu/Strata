@@ -1,0 +1,112 @@
+# Looped Qwen4-35B-A3B with Titus's adapter on `strata-q4-lite`
+
+This fork's `strata-q4-lite` (the engine of the Qwen4-35B-A3B `.strata` packs: Compact / Balanced / Ultra) runs
+Jason Titus's looped adapter, [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
+(MIT, from [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)), in place of Strata's own Loop
+add-on. Stock behaviour without an adapter is unchanged, and Strata's own `strata_dual_coda_loop_v1` file still loads.
+
+Base: Niko1221/Strata **v0.2.27** (`117c554a8`). The adapter math is ported from our Talus fork
+([aiordanescu/talus-public](https://github.com/aiordanescu/talus-public), branch `strix`, `src/kernels/cuda/loop_adapter.cu`,
+`docs/LOOPED.md`), where the same adapter was validated on Strix Halo.
+
+## Use it
+
+```sh
+strata-q4-lite --serve --model Qwen4-35B-A3B-Balanced.strata --ple-gguf Qwen4-35B-A3B-PLE-Q8_0.gguf --max-ctx 131072 --kv int8 \
+  --loop-adapter ckpt_best_alesha_v3.safetensors --loop-passes 3
+```
+
+The sidecar `ckpt_best_alesha_v3.json` (same stem) is read when it is next to the `.safetensors`; it carries the forms
+the adapter was trained with. Through `strata serve`, put the adapter path in the run config as `qwen4_loop` too (the
+server drops loop flags without it) and set `"loop_direct_t1": false` if thinking-off requests should loop as well
+(the server otherwise sends them to the stock pass; a request can always pick with `"loop_passes": 1 | T`).
+
+Files: `ckpt_best_alesha_v3.safetensors` + `ckpt_best_alesha_v3.json`, revision `7b08957` of the HF repo (730 F32
+tensors, 104.6 MB).
+
+| Flag / variable | Meaning |
+|---|---|
+| `--loop-adapter FILE` | The adapter. `format: alesha-v3` in the safetensors metadata (or `workspace_entry.*` tensors) picks this path; `strata_dual_coda_loop_v1` picks Strata's own. |
+| `--loop-passes T` | Core passes, 2..8 for a v3 adapter (Titus's is trained for 3). A request's `loop_passes: 1` runs the exact stock pass, which for this adapter is also the reference's T=1 control (all its LoRAs are zero). |
+| `--loop-expert-weight F`, `STRATA_Q4_LOOP_EXPERT_WEIGHT=F` | Expert placement: the core layers' (12..27) STRP scores are multiplied by F before the hottest experts are put on the card. Default: T while an adapter is loaded (those layers run T times per token). `1` keeps the file's order. |
+
+## What runs
+
+Pass 0 is the stock forward over layers 0..27. The anchor is the residual (all 4 hyper-connection streams) entering
+layer 12; `m_prev` is the residual leaving layer 27. Each extra pass p = 1..T-1:
+
+- **Workspace entry:** `ns = gnorm(m_prev) * norm_s`, `na = gnorm(anchor) * norm_a` (RMSNorm per token and stream,
+  eps 1e-6), `d = entry_b(entry_a [ns | na])`, then per (token, stream)
+  `h = a + gs * (s_hat - a) + gm * d * ds` with `s_hat = ns * rms(a) / rms(ns)` (`s_hat_mode: rms_match`) and
+  `ds = rms(a) / rms(d)` (`delta_rms_match`).
+- **Core layers 12..27** run again with their own GDN / attention state slots (Strata's existing per-pass slots).
+  Before layers 15, 19, 23 and 27 (`mixer_layers`) the **cross-pass mixer** runs:
+  `d = mix_b(mix_a(gnorm(m_prev) * norm))`, `h = h + dk * h + g * d * rms(h) / rms(d)`.
+- The gates are `base + pass[p-1] + rem[T-1-p]` (slots clamped to `T_max - 2`), through tanh.
+- `m_prev` becomes this pass's core exit. The coda (28..39) runs once after the last pass.
+
+Titus's checkpoint has LoRA tensors on every core and coda projection, but every LoRA B is zero, so they do nothing;
+the loader reads them, checks they are zero and skips them. q4-lite has no projection-level LoRA hooks, so an adapter
+with trained LoRAs (e.g. xupremix's) is refused with a message, as is LoopCD (`loop_cd_omega` other than 0; Titus's is
+0). The MTP drafter is off while a loop runs (Strata's rule for its own Loop too).
+
+Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for CUDA and HIP),
+`engine/src/q4lite/q4_engine.cu` (the extra passes), `engine/src/q4lite/q4_tier.cpp` + `q4_main.cpp` (placement weight).
+
+## Build
+
+- **AMD RX 6000 (gfx1030), Linux:** `tools/qwen4-titus/build_q4lite_gfx1030.sh` installs ROCm
+  `7.13.0a20260515` from AMD's TheRock `gfx103X-all` wheels into a venv (no sudo; the version Strata's setup pins for
+  gfx103x and the official `rx6000` package bundles) and builds `strata-q4-lite` with the release configure.
+  `ARCHS="gfx1030;gfx1031;gfx1032"` for the other RX 6000 cards.
+- **NVIDIA:** the usual q4-lite CUDA build (`cmake -S engine/src/q4lite -DQ4LITE_CUDA_ARCH=86 ...`), or
+  `tools/qwen4-titus/check_q4lite_cuda.sh` (CUDA 12.9, sm_86/89/120; `CUDA_ENV=` a conda env when the system gcc is
+  too new for nvcc).
+- **Mac (Metal):** `strata-q4-lite` is not built for Metal; Strata's Metal engine has its own loop
+  (`engine/metal/src/engine/loop.inc`), which this branch does not change.
+
+## Platforms
+
+| Platform | Status |
+|---|---|
+| AMD RX 6900 XT (gfx1030), CachyOS, ROCm 7.13.0a20260515 wheels | **Run and measured** (below) |
+| NVIDIA (CUDA 12.9, sm_86 / sm_89 / sm_120) | **Compiled only** (no NVIDIA card here) |
+| Other AMD (gfx11 / gfx12 / gfx1151) | Same source, not built or run here |
+| Mac (Metal) | Not affected (separate engine, unchanged) |
+
+## Checks (RX 6900 XT, Balanced pack + PLE Q8_0, int8 KV, 128K context, 2026-12-04)
+
+- **Load:** `loop v3 T=3 core=[12,28) entry rank 128, mixers at 15,19,23,27 (rank 128), t_max=3 s_hat=rms_match
+  delta_rms=1, 202 all-zero LoRAs skipped, 730 tensors read, 0 unread`.
+- **Stock parity:** greedy output on four fixed prompts (story, code, math, a thinking prompt) is byte-identical
+  between the official v0.2.27 `rx6000` engine package, v0.2.27 built from source with the recipe, and this branch
+  without an adapter.
+- **T=1 control:** with T=3 loaded, `loop_passes: 1` gives byte-identical output to stock on the same four prompts.
+- **Loop output:** T=3 answers the thinking prompt correctly (40 divisors) with different text; long story / code /
+  needle answers are coherent; the needle is found at 2K and 34K with T=2 and T=3.
+- **Spec / MTP:** not applicable (the engine turns the drafter off while a loop runs).
+
+## Speed and memory
+
+One request at a time, `bench.py` probes (fresh prompts, thinking off unless noted, `loop_passes` forced so
+thinking-off requests loop too). VRAM is the whole card including ~1.5 GB of desktop; RAM is the whole box.
+
+| | Stock | Titus T=2 | Titus T=3 | T=3, placement weight 1 | Strata's own Loop T=2 (v0.2.27 release) |
+|---|---:|---:|---:|---:|---:|
+| Decode, ~600-token story | **60.2** tok/s | 43.5 | 34.1 | 33.4 | 38.3 |
+| Chat thinking on / off | 47.0 / 48.7 | 34.7 / 35.7 | 28.5 / 29.5 | 25.2 / 26.2 | 29.8 / 31.0 |
+| Prompt ~2K tokens | **427** tok/s | 311 | 250 | 228 | 234 |
+| Prompt ~34K tokens | **416** tok/s | 300 | 240 | — | 225 |
+| Experts on the card | 5,907 (11.7 GiB) | 5,825 (11.4 GiB) | 5,830 (11.3 GiB) | 5,640 (11.3 GiB) | 5,670 |
+| VRAM / RAM / engine RSS | 16.3 GB / 12.9 GiB / 8.6 GiB | 16.3 / 13.5 / 9.4 | 16.3 / 14.2 / 10.0 | 16.3 / 14.2 / 10.0 | 16.3 / 13.7 / 9.5 |
+
+Decode scales with the layer count (40 layers stock, 56 at T=2, 72 at T=3, about half the experts in RAM): T=2 runs at
+72% of stock, T=3 at 57%. Titus's T=2 is 14% faster than Strata's own Loop at T=2 (no LoRA or coda work). Weighting the
+core layers' experts for the card is worth about 2% decode and 9% prompt at T=3.
+
+## Quality
+
+Quality evidence is Titus's own scorecard (vLLM, 681 problems: stock 75.4 % macro, T=2 76.5 %, **T=3 81.1 %**, 7 wins
+and 0 regressions; on the model card). It was not re-measured here: GSM8K is at its ceiling on this model (79/80 stock
+on the same card), and an AIME 2025 run (stock vs T=3, same seeds, 16K thinking) was stopped after 4 problems per arm
+(all correct in both), which says nothing either way. `bench/` probes used: llm_testing `ryzenpc/strata-qwen4/bench`.
