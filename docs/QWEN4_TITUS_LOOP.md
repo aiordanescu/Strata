@@ -260,6 +260,26 @@ Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for C
   the drafter change gives byte-identical greedy output to the build before it, stock and T=3, on the same four
   prompts through the server.
 
+### Check a build yourself (about five minutes)
+
+Two engine runs tell whether a build computes the same thing as ours. They matter most on NVIDIA, where this branch
+has only been compiled. `tools/qwen4-titus/bench/prompts12.ids` holds 12 mixed prompts as token ids (a story, an
+essay, code in four languages, JSON, a translation, maths, a proof; 4 with thinking on), `pthink8.ids` 8 short
+thinking prompts.
+
+```sh
+M="--model Qwen4-35B-A3B-Balanced.strata --ple-gguf Qwen4-35B-A3B-PLE-Q8_0.gguf --max-ctx 131072 --kv int8 --max-tokens 128"
+L="--loop-adapter ckpt_best_alesha_v3.safetensors --loop-passes 3"
+# 1. the drafter under the loop is exact: every line should end IDENTICAL, and the SUMMARY should say 12 / 12
+strata-q4-lite $M $L --mtp Qwen4-35B-A3B-MTP.strata --prompts tools/qwen4-titus/bench/prompts12.ids --gen 320
+# 2. same on thinking prompts: 8 / 8
+strata-q4-lite $M $L --mtp Qwen4-35B-A3B-MTP.strata --prompts tools/qwen4-titus/bench/pthink8.ids --gen 400
+```
+
+Each prompt is decoded with plain greedy and then with the drafter, and the token ids are compared. The start log
+should also say `730 tensors read, 0 unread`. If a line says DIFFERENT, or the engine stops, please open an issue on
+this fork with the output, the card and the driver version.
+
 ### The drafter under the loop (2026-12-05, same card and pack)
 
 The engine's own test, `strata-q4-lite ... --prompts FILE --gen N --mtp Qwen4-35B-A3B-MTP.strata`, decodes each
