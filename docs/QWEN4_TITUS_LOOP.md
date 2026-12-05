@@ -11,9 +11,12 @@ Base: Niko1221/Strata **v0.2.27** (`117c554a8`). The adapter math is ported from
 
 ## NVIDIA quickstart (Linux)
 
-**Status:** this branch is built for NVIDIA (CUDA 12.9) but hasn't been run on an NVIDIA card yet. Every step below is
-how it runs on our RX 6900 XT; only the build step differs. That includes the MTP drafter under the loop (step 4):
-its CUDA path compiles, and has never been run on an NVIDIA card. Please report problems as an issue on this fork.
+**Status:** the engine has run on one NVIDIA card: an RTX 5080 (sm_120) on Windows 11, built with MSVC 19.51 and
+CUDA 13.4 by [cobra91](https://github.com/Niko1221/Strata/issues/8066#issuecomment-7444568874) (2026-12-05). Titus's
+adapter loaded complete and the MTP drafter under the loop was exact there (see [Platforms](#platforms)). We have no
+NVIDIA card: the steps below are how it runs on our RX 6900 XT with only the build step changed, and the Linux build
+and the control-app steps (4 and 5) have not been run on NVIDIA by anyone yet. Please report problems as an issue on
+this fork.
 
 ### 1. What you need
 
@@ -106,7 +109,7 @@ PY
 ```
 
 **Optional: the MTP drafter under the loop.** The control server removes `--mtp` from a looped start, so the drafter
-file goes into the config's `env` block (not yet run on NVIDIA, see Status; remove the block, or set
+file goes into the config's `env` block (remove the block, or set
 `"STRATA_Q4_LOOP_MTP": "0"`, to go back to the loop without a drafter):
 
 ```sh
@@ -242,7 +245,8 @@ Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for C
 | Platform | Status |
 |---|---|
 | AMD RX 6900 XT (gfx1030), CachyOS, ROCm 7.13.0a20260515 wheels | **Run and measured** (below) |
-| NVIDIA (CUDA 12.9, sm_86 / sm_89 / sm_120) | **Compiled only** (no NVIDIA card here), the drafter under the loop included: it uses no CUDA graphs, but that path has never run on an NVIDIA card. `--loop-mtp off` turns it off. |
+| NVIDIA RTX 5080 (sm_120), Windows 11, MSVC 19.51, CUDA 13.4.92 | **Run by cobra91** ([report](https://github.com/Niko1221/Strata/issues/8066#issuecomment-7444568874), 2026-12-05): clean build with `-DQ4LITE_CUDA_ARCH="89;120"`; Compact pack + PLE Q4, int8 KV, Titus T=3: `730 tensors read, 0 unread`; the drafter under the loop is exact, `12 / 12` (`prompts12.ids`, plain 50.6 → 84.2 tok/s, x1.66) and `8 / 8` (`pthink8.ids`, 50.6 → 94.6 tok/s, x1.87) with the commands under [Check a build yourself](#check-a-build-yourself-about-five-minutes). Not checked there: stock parity against the release, the server path. |
+| Other NVIDIA (sm_86 / sm_89; Linux, CUDA 12.9) | **Compiled only** here (`check_q4lite_cuda.sh`); not run. `--loop-mtp off` turns the drafter under the loop off. |
 | Other AMD (gfx11 / gfx12 / gfx1151) | Same source, not built or run here |
 | Mac (Metal) | Not affected (separate engine, unchanged) |
 
@@ -262,8 +266,8 @@ Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for C
 
 ### Check a build yourself (about five minutes)
 
-Two engine runs tell whether a build computes the same thing as ours. They matter most on NVIDIA, where this branch
-has only been compiled. `tools/qwen4-titus/bench/prompts12.ids` holds 12 mixed prompts as token ids (a story, an
+Two engine runs tell whether a build computes the same thing as ours. They matter most on cards we have not run:
+so far one RX 6900 XT (us) and one RTX 5080 (cobra91, [Platforms](#platforms)). `tools/qwen4-titus/bench/prompts12.ids` holds 12 mixed prompts as token ids (a story, an
 essay, code in four languages, JSON, a translation, maths, a proof; 4 with thinking on), `pthink8.ids` 8 short
 thinking prompts.
 
