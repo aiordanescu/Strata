@@ -9,6 +9,122 @@ Base: Niko1221/Strata **v0.2.27** (`117c554a8`). The adapter math is ported from
 ([aiordanescu/talus-public](https://github.com/aiordanescu/talus-public), branch `strix`, `src/kernels/cuda/loop_adapter.cu`,
 `docs/LOOPED.md`), where the same adapter was validated on Strix Halo.
 
+## NVIDIA quickstart (Linux)
+
+**Status:** this branch is built for NVIDIA (CUDA 12.9) but hasn't been run on an NVIDIA card yet. Every step below is
+how it runs on our RX 6900 XT; only the build step differs. Please report problems as an issue on this fork.
+
+### 1. What you need
+
+- An NVIDIA RTX card and a driver that supports CUDA 12.9 (driver 575 or newer).
+- The CUDA 12.9 toolkit (`nvcc`), `cmake`, `ninja`, `git`, and `pip install -U huggingface_hub` for `hf`.
+- About 50 GB of free SSD space and 32 GB of RAM or more.
+- VRAM decides the pack: Compact fits 12 GB, Balanced 24 GB, Ultra 32 GB. A smaller card still runs, with the rest of
+  the experts read from RAM, just slower.
+
+**If your system gcc is newer than 14**, `nvcc` 12.9 refuses it. Make a self-contained toolchain once and point the
+build at it:
+
+```sh
+micromamba create -y -p ~/cuda129 -c conda-forge cuda-nvcc=12.9 cuda-cudart-dev=12.9 cuda-cccl=12.9 \
+  libcublas-dev=12.9 cuda-version=12.9 gxx_linux-64=13 cmake ninja
+export CUDA_ENV=~/cuda129
+```
+
+### 2. Build the engine
+
+Pick the arch for your card: RTX 30 = `86`, RTX 40 = `89`, RTX 50 = `120`. For an RTX 20, try `75`; it hasn't been
+tried.
+
+```sh
+git clone -b qwen4-titus-loop https://github.com/aiordanescu/Strata
+cd Strata
+CUDA_ARCHS=89 tools/qwen4-titus/check_q4lite_cuda.sh build-q4lite-cuda   # despite the name, this is the real build
+ls -l build-q4lite-cuda/strata-q4-lite                                    # your engine
+```
+
+### 3. Download the model and the adapters
+
+```sh
+mkdir -p ~/strata-models/qwen4 && cd ~/strata-models/qwen4
+# the pack for your VRAM (Balanced here), the lookup table, and the tokenizer
+hf download strata-engine/Qwen4-35B-A3B-Strata --local-dir . \
+  --include "Qwen4-35B-A3B-Balanced.strata" "Qwen4-35B-A3B-PLE-Q8_0.gguf" "tokenizer/*" "SHA256SUMS.txt"
+# loop adapter option A, Titus's (the one with the published gains):
+hf download sliderforthewin/Looped-Qwen4-35B-A3B --revision 7b08957 --local-dir ./titus \
+  --include "ckpt_best_alesha_v3.safetensors" "ckpt_best_alesha_v3.json"
+# loop adapter option B, Strata's own:
+hf download strata-engine/Qwen4-35B-A3B-Strata --local-dir . --include "Qwen4-35B-A3B-Loop.safetensors"
+```
+
+The tokenizer has to sit next to the pack (`tokenizer/`), or the setup in step 4 fails.
+
+### 4. Set up the server (Strata's control app)
+
+Get the control app from the upstream v0.2.27 release. It brings its own Python and the OpenAI-compatible server:
+
+```sh
+mkdir -p ~/strata-control && cd ~/strata-control
+curl -fsSLO https://github.com/Niko1221/Strata/releases/download/v0.2.27/strata-control-0.1.74.4-linux-x86_64.tar.gz
+tar xzf strata-control-0.1.74.4-linux-x86_64.tar.gz
+```
+
+Run the setup once. It checks the card, converts the tokenizer and writes a run config:
+
+```sh
+~/strata-control/*/bin/strata launch --model-path ~/strata-models/qwen4/Qwen4-35B-A3B-Balanced.strata \
+  --ple q8 --loop off --context 128k --access local --port 8081 --no-tui
+~/strata-control/*/bin/strata launch --stop
+```
+
+Find the run config it wrote (`install/strata-qwen4-35b-a3b-balanced.json` under Strata's data folder):
+
+```sh
+CFG=$(find ~ -path "*install/strata-qwen4-35b-a3b-*.json" 2>/dev/null | head -1); echo "$CFG"
+```
+
+Point that config at your engine and turn the loop on, with Titus's adapter at T=3 here:
+
+```sh
+python3 - "$CFG" ~/Strata/build-q4lite-cuda/strata-q4-lite ~/strata-models/qwen4/titus/ckpt_best_alesha_v3.safetensors 3 <<'PY'
+import json, sys
+cfg, exe, adapter, passes = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = json.load(open(cfg))
+d["exe"] = exe
+a = d["args"]
+for flag in ("--loop-adapter", "--loop-passes"):   # drop old loop flags if present
+    while flag in a: i = a.index(flag); del a[i:i+2]
+a += ["--loop-adapter", adapter, "--loop-passes", passes]
+d["qwen4_loop"] = adapter          # the server drops loop flags without this
+d["loop_direct_t1"] = False        # loop thinking-off requests too
+json.dump(d, open(cfg, "w"), indent=1)
+print("ok:", cfg)
+PY
+```
+
+For **Strata's own adapter** instead, pass `~/strata-models/qwen4/Qwen4-35B-A3B-Loop.safetensors` and `2`. The
+engine picks the code path from the file's format. For **stock**, remove `--loop-adapter` / `--loop-passes` and
+`qwen4_loop` from the config.
+
+### 5. Serve and test
+
+```sh
+~/strata-control/*/bin/strata serve --profile "$CFG" --host 127.0.0.1 --port 8081
+```
+
+From another terminal:
+
+```sh
+curl -s http://127.0.0.1:8081/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 17*24?"}],"max_tokens":2000}'
+```
+
+- **Per request:** `"loop_passes": 1` runs the exact stock pass; `"loop_passes": 3` runs the loop.
+- **Serving to other machines:** use `--host 0.0.0.0` and an API key: `strata launch ... --access lan --new-key`
+  writes one into the config, and clients send it as `Authorization: Bearer <key>`. Strata's server can run tools on
+  the box for a client, so don't expose it without a key.
+- **Any OpenAI-compatible client works** against `http://<host>:8081/v1`.
+
 ## Use it
 
 ```sh
