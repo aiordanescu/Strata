@@ -52,6 +52,12 @@ class LoopSamplingKeysAndValidation(unittest.TestCase):
         # Absent fields emit nothing (backwards-compatible).
         self.assertEqual(StrataEngine.sampling_keys({}), "")
 
+        # Loop4-HC Prompt-Split (strata-q4-lite with a Loop4-HC adapter): a bool, sent as 0 | 1, also on the q4s path
+        self.assertIn("loop_prompt_split=1", StrataEngine.sampling_keys({"loop_prompt_split": True}).split())
+        self.assertIn("loop_prompt_split=0", StrataEngine.sampling_keys({"loop_prompt_split": False}).split())
+        self.assertIn("loop_prompt_split=1", StrataEngine.sampling_keys({"loop_prompt_split": True}, q4s=True).split())
+        self.assertNotIn("loop_prompt_split", StrataEngine.sampling_keys({"loop_prompt_split": 1}))   # not a bool: not sent
+
         # Non-Flash-Next engines strip Flash-Next-only loop keys.
         for kw in ({"hy4": True}, {"inkling": True}):
             stripped = StrataEngine.sampling_keys(s, **kw)
