@@ -74,7 +74,7 @@ script). On strix it ran in `ubuntu:24.04` with build-essential, cmake and ninja
 
 ## Checks
 
-On strix (AMD Ryzen AI Max+ 395, Radeon 8060S gfx1151, 128 GB unified memory, Fedora 43), 2026-12-06: the Balanced
+On strix (AMD Ryzen AI Max+ 395, Radeon 8060S gfx1151, 128 GB unified memory, Fedora 44), 2026-12-06: the Balanced
 pack + PLE Q8_0 (strata-engine/Qwen4-35B-A3B-Strata revision `e41f363`, SHA256SUMS checked), `--max-ctx 131072 --kv
 int8`, every expert resident, the MTP drafter on (under the loop: the host verify cycle), Strata's own server
 (`terminal/serve/server.py`) from this branch, the FP32 sidecar. Raw results and scripts: aiordanescu/llm_testing
