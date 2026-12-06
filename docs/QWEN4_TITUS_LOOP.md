@@ -1,5 +1,7 @@
 # Looped Qwen4-35B-A3B with Titus's adapter on `strata-q4-lite`
 
+> Loop4-HC v3.0 (0xBakeer), another looped adapter for the same model, runs on this engine too: [LOOP4HC.md](LOOP4HC.md).
+
 This fork's `strata-q4-lite` (the engine of the Qwen4-35B-A3B `.strata` packs: Compact / Balanced / Ultra) runs
 Jason Titus's looped adapter, [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
 (MIT, from [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)), in place of Strata's own Loop
