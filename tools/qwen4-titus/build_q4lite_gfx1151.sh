@@ -8,7 +8,7 @@
 #   base:  Niko1221/Strata v0.2.27 (117c554a849ee34b46be7055de552d32fb1aa2b1) + this branch
 #   ROCm:  TheRock 7.14.1 for gfx1151 (the SDK root holds include/, lib/, lib/llvm/bin/clang++; the same install the
 #          strata-looped / talus-strix images on strix use)
-#   host:  Fedora 43 (strix), built in ubuntu:24.04 (build-essential, cmake, ninja) with the SDK mounted read-only
+#   host:  Fedora 44 (strix), built in ubuntu:24.04 (build-essential, cmake, ninja) with the SDK mounted read-only
 # Env: ROCM_SDK (required), ARCHS (default gfx1151), JOBS (default nproc).  The binary's RUNPATH points at $ROCM_SDK/lib.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
