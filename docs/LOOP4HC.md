@@ -1,0 +1,125 @@
+# Loop4-HC v3.0 on `strata-q4-lite` (Qwen4-35B-A3B, `.strata` packs)
+
+[0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B) (Apache-2.0,
+revision `4799cbc439b405d1bed9a0762da4fbe05c8da6c2`) is a looped recurrent-depth adapter for Qwen4-35B-A3B, asked for
+in [Niko1221/Strata#8347](https://github.com/Niko1221/Strata/issues/8347) by gmoroz. This branch (`qwen4-titus-loop`)
+runs it on the standalone `.strata` engine next to Jason Titus's adapter ([QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md))
+and Strata's own Loop file. The same port lives in our Talus fork
+([aiordanescu/talus-public `strix`](https://github.com/aiordanescu/talus-public/tree/strix), `docs/LOOPED.md`); the two
+share their bridge kernels file for file (`engine/src/q4lite/loop4hc_bridge.cuh` here,
+`src/kernels/cuda/loop4hc_bridge.cuh` there).
+
+Experimental. Built and run for AMD Strix Halo (gfx1151, 128 GB unified memory); the CUDA build of these sources has
+not been compiled or run.
+
+## Use it
+
+Files: `loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors` + `loop4hc_v30_qwen4_35b_zero_lora_fp32.json` (the
+sidecar is required: the loader knows the format by its `"version": "loop4-hc-v3.0-zero-lora"`). SHA-256 on the card:
+FP32 `9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214`, BF16
+`4911eb3d5a60cf3180ec8a47d392547c050e84a1395c139c289a198360e8c151` (either loads; FP32 is what was tested).
+
+```sh
+strata-q4-lite --serve --model Qwen4-35B-A3B-Balanced.strata --ple-gguf Qwen4-35B-A3B-PLE-Q8_0.gguf --max-ctx 131072 --kv int8 \
+  --loop-adapter loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors --loop-passes 3 [--loop-prompt-split on]
+```
+
+- `--loop-passes 3` (2..8; 1 = the stock model). Requests may still send `loop_passes: 1` (the stock single pass).
+- **Uniform T=3** (default): prompt and generation both run 3 passes.
+- **Prompt-Split** (`T_prompt=1 -> T_gen=3`): `--loop-prompt-split on` makes it the default; a request's own
+  `"loop_prompt_split": true | false` (OpenAI / Anthropic body field, next to `loop_passes`) overrides it per request.
+  Strata's server passes the field through (`serve/server.py`, `server_parts/http_api.py`; the run config's
+  `sampling` block takes it too); an engine without a Loop4-HC adapter answers it with an error, and the server leaves it
+  out for such engines.
+- The run config, as for Titus's adapter: the flags in `args`, `qwen4_loop` = the adapter path (the server drops loop
+  flags without it), and `STRATA_Q4_LOOP_MTP_FILE=<MTP.strata>` in `env` for the MTP drafter under the loop.
+- LoopCD (`loop_cd_omega`) is not ported to this engine (Talus has it); a sidecar with a nonzero omega is refused.
+
+The engine's start line: `q4lite: loop Loop4-HC v3.0 T=3 (trained 4) core=[12,28) entry rank 128, mixers after
+15,19,23,27 (rank 128), query 64, 76 tensors read, 0 unread, sidecar loop4hc_v30_qwen4_35b_zero_lora_fp32.json`, and
+INFO carries `loop_format=loop4hc loop_prompt_split=0|1`.
+
+## What runs
+
+Same skeleton as Titus's adapter (core layers 12..27 three times, 4 hyper-connection streams of 2048, own GDN and
+attention state per pass, no LoRAs), other bridges. Both are softmax depth attention over the pass history, per token
+and per stream:
+
+- **Workspace entry** before extra pass p: candidates `[a, rms_match(s_0, a) .. rms_match(s_{p-1}, a)]` (`a` the
+  anchor entering layer 12, `s_k` pass k's core exit).
+- **Cross-pass mixers after layers 15, 19, 23, 27**: candidates `[x, rms_match(m_0, x) ..]` (`x` that layer's output
+  on pass p, `m_k` its output on pass k; pass k's core exit is layer 27's output after its mixer).
+- `q = unit(base) q_proj + q_pass_emb + q_rem_emb`, `k_j = unit(C_j) k_proj` (2048 -> 64 per stream), `alpha =
+  softmax(q.k / 8 + slot bias)`, `s = sum alpha_j C_j`, `delta = B (A [norm_s(s) | norm_a(a)])` (entry) or
+  `B (A norm(s))` (mixer), `out = base + tanh(g1) * (s - base) + tanh(g2) * delta * rms(base) / rms(delta)`; FP32,
+  eps 1e-6, gates / query offsets / slot biases folded per pass at load.
+
+Per token the engine keeps the anchor and, for passes 0..T-2, the outputs of the four kept layers
+(`1 + 4 x (T-1)` rows of `hc*D` floats, 9 at T=3) for the widest forward (`--max-tokens`).
+
+**Prompt-Split** follows `vllm_loop4hc` (`LOOP4HC_PROMPT_SPLIT=1`): a prompt forward still runs all three passes (each
+pass's KV and GDN state advances) but with the bridges off: an extra pass starts from the anchor and has no mixers, and
+the coda reads pass 0's exit, so the prompt's logits (and the first generated token) are the stock model's. Generated
+tokens run the full loop. vLLM puts the last prompt token in the prefill, as here; the reference's exl3 and MLX
+runners instead run the last prompt token as a decode step with the bridges.
+
+**Prompt cache**: the resident state is tagged with the mode it was built in (Uniform, Prompt-Split, or bypassed
+`loop_passes: 1`); a request in another mode reads its whole prompt again, so a prompt cached in one mode is never
+reused by another. Within one mode a later turn reuses the earlier turns' state, generated tokens included.
+
+## Build (gfx1151)
+
+`tools/qwen4-titus/build_q4lite_gfx1151.sh` (TheRock ROCm 7.14.1 for gfx1151, `ROCM_SDK` = its root; pins in the
+script). On strix it ran in `ubuntu:24.04` with build-essential, cmake and ninja, 24 GiB memory cap.
+
+## Checks
+
+On strix (AMD Ryzen AI Max+ 395, Radeon 8060S gfx1151, 128 GB unified memory, Fedora 43), 2026-12-06: the Balanced
+pack + PLE Q8_0 (strata-engine/Qwen4-35B-A3B-Strata revision `e41f363`, SHA256SUMS checked), `--max-ctx 131072 --kv
+int8`, every expert resident, the MTP drafter on (under the loop: the host verify cycle), Strata's own server
+(`terminal/serve/server.py`) from this branch, the FP32 sidecar. Raw results and scripts: aiordanescu/llm_testing
+`bench/loop4hc/`.
+
+- **Kernel parity** (`tools/loop4hc/`): `make_parity_case.py` builds a random Loop4-HC sidecar (every gate, embedding
+  and bias random) and computes reference outputs with the adapter's own `loop4hc/modules.py` (`fetch_reference.sh` pins
+  it); `run_parity.sh` runs them through `LoopAdapter::load` and `entry4` / `mixer4` (entry and the four mixers, K = 2, 3,
+  4, at 3 and 80 rows): 30 of 30 within 1e-3 of the bridge's effect, worst 4.8e-6. Built with
+  `-DLOOP4HC_BREAK_FOR_TEST` (one wrong slot bias) it fails 30 of 30 (worst 0.40).
+- **Loader**: a missing, an unexpected and a wrong-shaped tensor are each refused, by name.
+- **Regressions**: stock (no adapter) and Titus's adapter at T=3 give byte-identical greedy output to this branch
+  before Loop4-HC (`7bd886558`, built the same way) on four probe prompts.
+- **T=1 = stock**: with Loop4-HC loaded, a request's `loop_passes: 1` gives stock's output byte for byte.
+- **MTP drafter under the loop**: byte-identical to the drafter off (`STRATA_Q4_LOOP_MTP=0`), Uniform and Prompt-Split.
+- **Prompt-Split by request and by flag**: `"loop_prompt_split": true` and `--loop-prompt-split on` give the same
+  output; each answer starts as stock's does.
+- **Coherence**: code, prose, a short reasoning answer, a 675-token prompt summary, both modes.
+- **Prompt cache**: a second turn reads only its new tokens (144 reused, 32 read) in both modes. Across modes: a
+  Prompt-Split request after a Uniform one reads its whole prompt again (244 of 244), a Prompt-Split one after it
+  reuses the state (265 reused, 22 read), and a Uniform one after that reads everything again (287 of 287). (An exact
+  resend reads its prompt again in any mode: the resident state holds the previous answer's tokens too and cannot be
+  rewound; the answer is the same.)
+- **Long prompts**: ~2.3K and ~37K-token prompts with a fact in the middle: found.
+- **GSM8K-20** (one sample, server sampling, thinking on): Uniform 19/20, Prompt-Split 18/20: a sanity check only; the
+  card's evaluation (vLLM, 681 problems): stock 80.29 %, Uniform T=3 81.02 %, Prompt-Split T=3 80.86 %.
+
+Speed (tok/s; decode = 512-token greedy answers with the loop forced by `loop_passes: 3`; prompt = a fresh prompt):
+
+| Run | decode code | decode prose | prompt ~2.3K | prompt ~37K |
+|---|---:|---:|---:|---:|
+| stock | 44.2 | 43.7 | 411 | 396 |
+| Titus T=3 | 43.4 | 28.6 | 227 | 218 |
+| **Loop4-HC Uniform T=3** | **41.7** | **28.9** | **225** | **217** |
+| **Loop4-HC Prompt-Split T=3** | **42.1** | **27.6** | **234** | **225** |
+
+Memory: ~29 GiB used with the adapter (28 stock): the whole Balanced pack resident. Stock decode here runs without
+the drafter's speed-up the loop gets (stock's window graphs vs the host cycle; code decode under the loop is helped
+by 80+ % draft acceptance), so compare the looped rows with each other. Prompt-Split reads prompts about as fast as
+Uniform: the prompt still runs all three passes (only the bridges are skipped).
+
+Not checked: a CUDA build of these sources; the RX 6900 XT (gfx1030) build with this adapter; an end-to-end logit
+comparison against `vllm_loop4hc`; T other than 3 on the model; the BF16 sidecar on the model.
+
+## Credits
+
+0xBakeer (the adapter, `loop4hc/modules.py`, `vllm_loop4hc`), gmoroz (the request, #8347), Jason Titus and alesha-pro
+(the looped-Qwen line this builds on), Niko1221 (Strata).
