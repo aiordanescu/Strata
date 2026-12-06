@@ -63,6 +63,9 @@ public:
     void reset();                        // empty context: position 0, zero recurrent state / histories / caches
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
+    // Loop4-HC Prompt-Split: true = the next forward() calls read prompt rows (every pass runs with the bridges off, the coda gets pass 0's exit)
+    void set_loop_prompt(bool on);
+    bool loop_l4() const;   // a Loop4-HC v3.0 adapter is loaded (Prompt-Split is available)
     bool loop_loaded() const;
     // the loaded adapter's core layers [lo, hi) and passes T (false: no loop)
     bool loop_core(int& lo, int& hi, int& passes) const;

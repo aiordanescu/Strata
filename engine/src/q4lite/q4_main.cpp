@@ -12,6 +12,8 @@
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 //   --loop-adapter FILE --loop-passes T --mtp MTP.strata [--loop-mtp on|off]   the drafter under a loop adapter (on by default; off, or STRATA_Q4_LOOP_MTP=0: the drafter is dropped while
 //                                       the loop runs, as before).  STRATA_Q4_LOOP_MTP_FILE=MTP.strata: the drafter file of a looped start whose --mtp did not arrive (a server that filters flags)
+//   --loop-adapter loop4hc_v30_..._fp32.safetensors --loop-passes T [--loop-prompt-split on|off]   Loop4-HC v3.0 (q4_loop.hpp); Prompt-Split: the prompt at stock depth,
+//                                       generation at T (a request's loop_prompt_split=0|1 overrides the default)
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -59,6 +61,7 @@ struct Opts {
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
     int loop_mtp = -1;                  // --loop-mtp on|off: the MTP drafter while a loop adapter runs (-1: STRATA_Q4_LOOP_MTP, else on)
+    bool loop_prompt_split = false;     // --loop-prompt-split on|off: Loop4-HC Prompt-Split by default (a request's loop_prompt_split overrides it)
 #if defined(STRATA_USE_HIP)
     int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
 #else
@@ -164,6 +167,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
+        else if (a == "--loop-prompt-split") {
+            const std::string v = next();
+            if (v == "on" || v == "1") o.loop_prompt_split = true; else if (v == "off" || v == "0") o.loop_prompt_split = false;
+            else { std::fprintf(stderr, "--loop-prompt-split must be on or off\n"); return false; }
+        }
         else if (a == "--loop-mtp") {
             const std::string v = next();
             if (v == "on" || v == "1") o.loop_mtp = 1; else if (v == "off" || v == "0") o.loop_mtp = 0;
@@ -308,6 +316,7 @@ int main(int argc, char** argv) {
     }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    if (o.loop_prompt_split && !eng.loop_l4()) { std::fprintf(stderr, "--loop-prompt-split needs a Loop4-HC v3.0 adapter (--loop-adapter, --loop-passes >= 2)\n"); return 2; }
     // the MTP drafter.  Stock: loaded after the experts took the card, out of the reserve (as before).  Under a loop adapter: loaded now, before the experts are placed, so that
     // the placement sees what is really left of the card and the default reserve is enough (the drafter's scratch + KV grow with --max-ctx and the prefill chunk).
     Q4Mtp mtp;
@@ -388,6 +397,11 @@ int main(int argc, char** argv) {
             char xb[160];
             std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
             sc.extra_info = xb;
+        }
+        if (eng.loop_l4()) {   // Loop4-HC: requests may send loop_prompt_split=0|1 (INFO says the format and the default)
+            sc.loop_l4 = true;
+            sc.loop_prompt_split = o.loop_prompt_split;
+            sc.extra_info += o.loop_prompt_split ? " loop_format=loop4hc loop_prompt_split=1" : " loop_format=loop4hc loop_prompt_split=0";
         }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
         sc.model_base = o.model;

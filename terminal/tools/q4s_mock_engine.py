@@ -27,7 +27,7 @@ IGNORED_FLAGS = {"--vision": 1, "--loop-coda": 1, "--loop-direct-t1": 0, "--spec
                  "--conversation-cache-mib": 1, "--ple-io": 1, "--threads": 1, "--batch": 1, "--logits-rows": 1, "--kv-init": 1, "--tail-role-token": 1, "--session-save-reclaim": 0,
                  "--no-mmap": 0, "--ple-ram": 1}
 GEN_KEYS = {"temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking"}
-LOOP_GEN_KEYS = {"loop_passes", "loop_cd_omega", "loop_cd_thinking"}                  # the engine since 2eea8b18f1 (INT #48), and only with a Loop loaded
+LOOP_GEN_KEYS = {"loop_passes", "loop_cd_omega", "loop_cd_thinking", "loop_prompt_split"}                  # the engine since 2eea8b18f1 (INT #48), and only with a Loop loaded
 END_IDS = tuple(int(x) for x in (os.environ.get("Q4S_MOCK_END_IDS") or "248046,248044").split(","))
 
 

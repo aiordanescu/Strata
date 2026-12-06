@@ -1,5 +1,6 @@
 // src/q4lite/q4_loop.cu - see q4_loop.hpp.  Self-contained: a safetensors reader (BF16 -> fp32), the weights on the device and five small kernels.
 #include "q4_loop.hpp"
+#include "loop4hc_bridge.cuh"   // Loop4-HC's depth-attention bridges (shared with our Talus fork)
 
 #include "strata/ling32/ling32_json.hpp"
 
@@ -275,6 +276,223 @@ void LoopAdapter::destroy() {
     v3_ = s_hat_rms_ = delta_rms_ = false;
     ent3_ = Entry3{};
     mix3_.clear();
+    l4_ = false;
+    n_taps_ = 0;
+    tap_mask_ = 0;
+    l4ent_ = Bridge4{};
+    l4mix_.clear();
+    d_st_ = nullptr;
+}
+
+// ---- Loop4-HC v3.0 (see q4_loop.hpp; the depth attention and the combine are loop4hc_bridge.cuh, shared with Talus)
+namespace {
+constexpr const char* kLoop4hcVersion = "loop4-hc-v3.0-zero-lora";
+
+std::string sidecar_of(const std::string& path) {
+    const size_t dot = path.rfind('.');
+    return (dot == std::string::npos ? path : path.substr(0, dot)) + ".json";
+}
+}  // namespace
+
+int LoopAdapter::l4_tap(int il) const {
+    if (!l4_ || !is_core(il)) return -1;
+    const int i = il - core_start_;
+    if (((tap_mask_ >> i) & 1ull) == 0) return -1;
+    return __builtin_popcountll(tap_mask_ & ((1ull << i) - 1ull));
+}
+
+bool LoopAdapter::load_l4(const std::string& path, std::ifstream& f, const void* tensors, uint64_t data0, int passes, int D, int hc, int n_layers, int max_tokens, int device,
+                          std::string& err) {
+    const auto& T = *static_cast<const std::map<std::string, TInfo>*>(tensors);
+    if (passes < 2 || passes > loop4hc::kMaxCand) { err = "loop: --loop-passes must be 2 .. 8 for a Loop4-HC adapter (1 = the stock model)"; return false; }
+    const std::string side = sidecar_of(path);
+    std::ifstream sj(side);
+    std::stringstream ss;
+    ss << sj.rdbuf();
+    using J = ling32::json::JVal;
+    int c0 = 0, c1 = 0, er = 0, mr = 0, qd = 0, tp = 0;
+    std::vector<int> mixer_layers;
+    try {
+        const J root = ling32::json::json_parse(ss.str());
+        auto num = [&](const char* k, double& out) -> bool {
+            const J* v = root.get(k);
+            if (!v || v->t != J::Num) { err = "loop: " + side + ": '" + std::string(k) + "' is missing"; return false; }
+            out = v->f();
+            return true;
+        };
+        double layers, hidden, hcc, cs, ce, e1, m1, q1, t1, eps, lr, clr, rlr;
+        if (!num("num_hidden_layers", layers) || !num("hidden_size", hidden) || !num("hc_count", hcc) || !num("core_start", cs) || !num("core_end", ce) ||
+            !num("entry_rank", e1) || !num("mixer_rank", m1) || !num("query_dim", q1) || !num("max_trained_passes", t1) || !num("rms_eps", eps) ||
+            !num("lora_rank", lr) || !num("coda_lora_rank", clr) || !num("router_lora_rank", rlr)) return false;
+        if (static_cast<int>(layers) != n_layers || static_cast<int>(hidden) != D || static_cast<int>(hcc) != hc) {
+            err = "loop: " + side + " is for " + std::to_string(static_cast<int>(layers)) + " layers x " + std::to_string(static_cast<int>(hidden)) + " x " +
+                  std::to_string(static_cast<int>(hcc)) + " streams; the model has " + std::to_string(n_layers) + " x " + std::to_string(D) + " x " + std::to_string(hc);
+            return false;
+        }
+        if (lr != 0 || clr != 0 || rlr != 0) { err = "loop: " + side + " has nonzero LoRA ranks; only the zero-LoRA Loop4-HC v3.0 export is implemented"; return false; }
+        if (static_cast<int>(q1) != loop4hc::kQ) { err = "loop: Loop4-HC query_dim must be 64"; return false; }
+        if (std::fabs(eps - 1e-6) > 1e-12) { err = "loop: Loop4-HC rms_eps must be 1e-6"; return false; }
+        c0 = static_cast<int>(cs); c1 = static_cast<int>(ce); er = static_cast<int>(e1); mr = static_cast<int>(m1); qd = static_cast<int>(q1); tp = static_cast<int>(t1);
+        if (const J* v = root.get("loop_cd_omega"); v && v->t == J::Num && v->f() != 0.0) { err = "loop: LoopCD is not ported to strata-q4-lite (Talus has it)"; return false; }
+        const J* ml = root.get("mixer_layers");
+        if (!ml || ml->t != J::Arr || ml->a.empty()) { err = "loop: " + side + ": 'mixer_layers' is missing"; return false; }
+        for (const J& e : ml->a) mixer_layers.push_back(static_cast<int>(e.i()));
+    } catch (const std::exception& e) { err = "loop: " + side + ": " + e.what(); return false; }
+    std::sort(mixer_layers.begin(), mixer_layers.end());
+    if (c0 < 1 || c1 <= c0 || c1 > n_layers || c1 - c0 > 64) { err = "loop: core range [" + std::to_string(c0) + ", " + std::to_string(c1) + ") does not fit"; return false; }
+    for (int l : mixer_layers) if (l < c0 || l >= c1) { err = "loop: mixer layer " + std::to_string(l) + " is outside the core"; return false; }
+    if (er < 1 || er > kMaxRank || mr < 1 || mr > kMaxRank || tp < 2) { err = "loop: Loop4-HC ranks must be 1..128 and max_trained_passes >= 2"; return false; }
+    const int64_t HC = hc, N = D, HD = static_cast<int64_t>(hc) * D, Q = qd, E = tp - 1;
+    // the format: every tensor by name and shape; a missing, unexpected or wrong-shaped one is named and refused
+    std::map<std::string, std::vector<int64_t>> want;
+    auto common = [&](const std::string& p, const char* self_bias, const char* g1, const char* g2) {
+        want[p + "q_proj"] = {HC, N, Q}; want[p + "k_proj"] = {HC, N, Q};
+        want[p + "q_pass_emb"] = {E, HC, Q}; want[p + "q_rem_emb"] = {E, HC, Q};
+        want[p + self_bias] = {HC}; want[p + "slot_bias"] = {E, HC};
+        for (const char* gn : {g1, g2}) { want[p + gn + "_base"] = {HC, N}; want[p + gn + "_pass"] = {E, HC, N}; want[p + gn + "_rem"] = {E, HC, N}; }
+    };
+    common("workspace_entry.", "anchor_logit_bias", "g_open", "g_mix");
+    want["workspace_entry.norm_s.weight"] = {HC, N}; want["workspace_entry.norm_a.weight"] = {HC, N};
+    want["workspace_entry.entry_a"] = {er, 2 * HD}; want["workspace_entry.entry_b"] = {HD, er};
+    for (int l : mixer_layers) {
+        const std::string p = "cross_pass_mixers." + std::to_string(l) + ".";
+        common(p, "self_logit_bias", "g_state", "gamma");
+        want[p + "norm.weight"] = {HC, N}; want[p + "mix_a"] = {mr, HD}; want[p + "mix_b"] = {HD, mr};
+    }
+    auto shp = [](const std::vector<int64_t>& s) { std::string r = "["; for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]); return r + "]"; };
+    std::string missing, extra, bad;
+    int nm = 0, nx = 0, nb = 0;
+    for (const auto& kv : want) {
+        auto it = T.find(kv.first);
+        if (it == T.end()) { if (nm++ < 4) missing += (missing.empty() ? "" : ", ") + kv.first; continue; }
+        if (it->second.shape != kv.second && nb++ < 4) bad += (bad.empty() ? "" : ", ") + kv.first + " " + shp(it->second.shape) + " (want " + shp(kv.second) + ")";
+    }
+    for (const auto& kv : T) if (!want.count(kv.first) && nx++ < 4) extra += (extra.empty() ? "" : ", ") + kv.first;
+    if (nm || nx || nb) {
+        err = "loop: not a Loop4-HC v3.0 checkpoint for this model:";
+        if (nm) err += " " + std::to_string(nm) + " missing (" + missing + (nm > 4 ? ", ..." : "") + ");";
+        if (nx) err += " " + std::to_string(nx) + " unexpected (" + extra + (nx > 4 ? ", ..." : "") + ");";
+        if (nb) err += " " + std::to_string(nb) + " wrong shape (" + bad + (nb > 4 ? ", ..." : "") + ");";
+        return false;
+    }
+    core_start_ = c0; core_end_ = c1; coda_n_ = 0;
+    passes_ = passes; D_ = D; hc_ = hc; n_layers_ = n_layers; max_tokens_ = max_tokens; device_ = device;
+    l4_ = true;
+    LP_CK(cudaSetDevice(device), err);
+    auto read = [&](const std::string& name, std::vector<float>& out) -> bool {
+        const TInfo& t = T.at(name);
+        uint64_t n = 1;
+        for (int64_t d : t.shape) n *= static_cast<uint64_t>(d);
+        const int es = t.dtype == "F32" ? 4 : t.dtype == "BF16" ? 2 : 0;
+        if (!es || t.b - t.a != n * es) { err = "loop: tensor " + name + " is not F32 / BF16 of its shape"; return false; }
+        f.clear();
+        f.seekg(static_cast<std::streamoff>(data0 + t.a));
+        out.resize(n);
+        if (es == 4) f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n * 4));
+        else {
+            std::vector<uint16_t> raw(n);
+            f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(n * 2));
+            for (uint64_t i = 0; i < n; ++i) { const uint32_t w = static_cast<uint32_t>(raw[i]) << 16; std::memcpy(&out[i], &w, 4); }
+        }
+        if (!f) { err = "loop: truncated data for " + name; return false; }
+        return true;
+    };
+    auto slot = [&](int i) { return std::max(0, std::min(i, static_cast<int>(E) - 1)); };   // vllm_loop4hc's _clamp_slot
+    auto load_bridge = [&](const std::string& p, bool entry, Bridge4& b) -> bool {
+        std::vector<float> v, kp, qpe, qre, sb0, sb;
+        b.rank = entry ? er : mr;
+        if (!read(p + "q_proj", v) || !(b.q_proj = up(v, err))) return false;
+        if (!read(p + "k_proj", kp)) return false;
+        v.assign(kp.size(), 0.0f);
+        for (int64_t c = 0; c < HC; ++c) for (int64_t d = 0; d < N; ++d) for (int64_t q = 0; q < Q; ++q) v[(c * Q + q) * N + d] = kp[(c * N + d) * Q + q];
+        if (!(b.k_proj_t = up(v, err))) return false;
+        if (!read(p + (entry ? "norm_s.weight" : "norm.weight"), v)) return false;
+        for (float& x : v) x += 1.0f;
+        if (!(b.norm1 = up(v, err))) return false;
+        if (entry) {
+            if (!read(p + "norm_a.weight", v)) return false;
+            for (float& x : v) x += 1.0f;
+            if (!(b.norm2 = up(v, err))) return false;
+        }
+        if (!read(p + (entry ? "entry_a" : "mix_a"), v) || !(b.a = up(v, err))) return false;
+        if (!read(p + (entry ? "entry_b" : "mix_b"), v) || !(b.b = up(v, err))) return false;
+        if (!read(p + "q_pass_emb", qpe) || !read(p + "q_rem_emb", qre) || !read(p + (entry ? "anchor_logit_bias" : "self_logit_bias"), sb0) || !read(p + "slot_bias", sb)) return false;
+        const char* gn[2] = {entry ? "g_open" : "g_state", entry ? "g_mix" : "gamma"};
+        std::vector<float> gb[2], gp[2], gr[2];
+        for (int k = 0; k < 2; ++k)
+            if (!read(p + gn[k] + "_base", gb[k]) || !read(p + gn[k] + "_pass", gp[k]) || !read(p + gn[k] + "_rem", gr[k])) return false;
+        for (int pass = 1; pass < passes; ++pass) {
+            const int pi = slot(pass - 1), ri = slot(passes - 1 - pass);
+            std::vector<float> qh(static_cast<size_t>(HC * Q)), bias(static_cast<size_t>((pass + 1) * HC));
+            for (int64_t i = 0; i < HC * Q; ++i) qh[i] = qpe[pi * HC * Q + i] + qre[ri * HC * Q + i];
+            for (int64_t c = 0; c < HC; ++c) bias[c] = sb0[c];
+            for (int j = 1; j <= pass; ++j) for (int64_t c = 0; c < HC; ++c) bias[j * HC + c] = sb[slot(j - 1) * HC + c];
+            b.q_hor.push_back(up(qh, err));
+            b.bias.push_back(up(bias, err));
+            if (!b.q_hor.back() || !b.bias.back()) return false;
+            for (int k = 0; k < 2; ++k) {
+                std::vector<float> g(static_cast<size_t>(HD));
+                for (int64_t j = 0; j < HD; ++j) g[j] = std::tanh(gb[k][j] + gp[k][pi * HD + j] + gr[k][ri * HD + j]);
+                float* dg = up(g, err);
+                if (!dg) return false;
+                (k == 0 ? b.g1 : b.g2).push_back(dg);
+            }
+        }
+        return true;
+    };
+    if (!load_bridge("workspace_entry.", true, l4ent_)) return false;
+    l4mix_.assign(static_cast<size_t>(c1 - c0), Bridge4{});
+    tap_mask_ = 0;
+    for (int l : mixer_layers) {
+        if (!load_bridge("cross_pass_mixers." + std::to_string(l) + ".", false, l4mix_[l - c0])) return false;
+        tap_mask_ |= 1ull << (l - c0);
+    }
+    tap_mask_ |= 1ull << (c1 - c0 - 1);   // the core exit is kept too (the entry's candidates)
+    n_taps_ = __builtin_popcountll(tap_mask_);
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_ns_), static_cast<size_t>(max_tokens) * HD * sizeof(float)), err);
+    allocs_.push_back(d_ns_);
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_na_), static_cast<size_t>(max_tokens) * HD * sizeof(float)), err);
+    allocs_.push_back(d_na_);
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_st_), static_cast<size_t>(max_tokens) * HD * sizeof(float)), err);
+    allocs_.push_back(d_st_);
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_tmp_), static_cast<size_t>(max_tokens) * kMaxRank * sizeof(float)), err);
+    allocs_.push_back(d_tmp_);
+    std::string ml;
+    for (int l : mixer_layers) ml += (ml.empty() ? "" : ",") + std::to_string(l);
+    char buf[400];
+    std::snprintf(buf, sizeof buf, "loop Loop4-HC v3.0 T=%d (trained %d) core=[%d,%d) entry rank %d, mixers after %s (rank %d), query %d, %zu tensors read, 0 unread, sidecar %s",
+                  passes, tp, c0, c1, er, ml.c_str(), mr, qd, want.size(), side.substr(side.rfind('/') + 1).c_str());
+    summary_ = buf;
+    return true;
+}
+
+void LoopAdapter::bridge4(const Bridge4& b, bool entry, int pass, const float* base, const float* const* prev, float* out, int N, cudaStream_t s) {
+    const int hd = hc_ * D_, pi = pass - 1;
+    loop4hc::AttnArgs a;
+    a.base = base;
+    for (int j = 0; j < pass; ++j) a.prev[j] = prev[j];
+    a.K = pass + 1;
+    a.q_proj = b.q_proj; a.k_proj_t = b.k_proj_t; a.q_hor = b.q_hor[pi]; a.bias = b.bias[pi]; a.norm_w = b.norm1;
+    a.s_out = d_st_; a.ns_out = d_ns_;
+    a.n = N; a.D = D_; a.hc = hc_; a.eps = 1e-6f;
+    loop4hc::launch_depth_attn(a, s);
+    if (entry) {
+        k_gnorm<<<dim3(hc_, N), kTG, 0, s>>>(base, b.norm2, d_na_, D_, hc_, 1e-6f);
+        k_proj_a_tile<<<dim3(b.rank, (N + kTok - 1) / kTok), kTG, 0, s>>>(d_ns_, d_na_, b.a, 2 * hd, d_tmp_, hd, b.rank, N);
+    } else {
+        k_proj_a_tile<<<dim3(b.rank, (N + kTok - 1) / kTok), kTG, 0, s>>>(d_ns_, nullptr, b.a, hd, d_tmp_, hd, b.rank, N);
+    }
+    k_proj_b_tile<<<dim3((hd + 255) / 256, (N + kTok - 1) / kTok), 256, 0, s>>>(d_tmp_, b.b, d_na_, hd, b.rank, N);   // delta into d_na_
+    loop4hc::launch_combine(base, d_st_, d_na_, b.g1[pi], b.g2[pi], out, nullptr, N, D_, hc_, 1e-6f, s);
+}
+
+void LoopAdapter::entry4(int pass, const float* anchor, const float* const* exits, float* h, int N, cudaStream_t s) {
+    bridge4(l4ent_, true, pass, anchor, exits, h, N, s);
+}
+
+void LoopAdapter::mixer4(int il, int pass, float* h, const float* const* taps, int N, cudaStream_t s) {
+    if (!l4_has_mixer(il)) return;
+    bridge4(l4mix_[il - core_start_], false, pass, h, taps, h, N, s);
 }
 
 bool LoopAdapter::load(const std::string& path, const std::string& coda, int passes, int D, int hc, int n_layers, int max_tokens, int device, std::string& err) {
@@ -285,6 +503,22 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     std::map<std::string, std::string> meta;
     uint64_t data0 = 0;
     if (!read_header(f, T, meta, data0, err)) return false;
+    {   // Loop4-HC v3.0: its sidecar's "version"
+        std::ifstream sj(sidecar_of(path));
+        if (sj) {
+            std::stringstream ss;
+            ss << sj.rdbuf();
+            try {
+                const ling32::json::JVal root = ling32::json::json_parse(ss.str());
+                const ling32::json::JVal* v = root.get("version");
+                if (v && v->t == ling32::json::JVal::Str) {
+                    if (v->s == kLoop4hcVersion) return load_l4(path, f, &T, data0, passes, D, hc, n_layers, max_tokens, device, err);
+                    err = "loop: sidecar version '" + v->s + "' is not a format this engine knows";
+                    return false;
+                }
+            } catch (const std::exception&) {}   // a sidecar this reader cannot parse: load_v3 reads it again and reports
+        }
+    }
     if ((meta.count("format") && meta["format"] == "alesha-v3") || T.count("workspace_entry.entry_a"))
         return load_v3(path, f, &T, data0, passes, D, hc, n_layers, max_tokens, device, err);
     if (passes < 2 || passes > 3) { err = "loop: --loop must be 2 or 3 (the file holds core_lora.pass_1 and pass_2)"; return false; }

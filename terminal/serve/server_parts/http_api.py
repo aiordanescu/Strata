@@ -592,6 +592,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config sampling.loop_cd_thinking={value!r}: expected true or false")
             out[key] = value
+        elif key == "loop_prompt_split":     # Loop4-HC Prompt-Split (strata-q4-lite with a Loop4-HC adapter)
+            if not isinstance(value, bool):
+                raise SystemExit(f"[strata] config sampling.loop_prompt_split={value!r}: expected true or false")
+            out[key] = value
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
@@ -641,6 +645,9 @@ def check_request_sampling(req) -> None:
     lct = (req or {}).get("loop_cd_thinking")
     if lct is not None and not isinstance(lct, bool):
         raise ValueError("loop_cd_thinking: true or false")
+    lps = (req or {}).get("loop_prompt_split")
+    if lps is not None and not isinstance(lps, bool):
+        raise ValueError("loop_prompt_split: true or false")
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

@@ -48,6 +48,8 @@ struct ServeCfg {
     int max_ctx = 8192, chunk = 256;
     std::string model_base, tier = "A", extra_info;   // extra_info: more key=value words for the INFO line
     int loop_passes = 0;                              // the owner's Loop: T when it is loaded (INFO loop_passes=T; a request's loop_passes=1 runs the stock single pass), 0 = not loaded
+    bool loop_l4 = false;                             // a Loop4-HC v3.0 adapter is loaded (INFO loop_format=loop4hc; Prompt-Split is available)
+    bool loop_prompt_split = false;                   // Loop4-HC: the default for requests that send no loop_prompt_split (--loop-prompt-split)
     int layers = 40, vocab = 248320;
     std::vector<int> eos = {248046, 248044};          // <|im_end|>, <|endoftext|> (generation_config.json)
     int vram_ranks = 0, host_ranks = 0;
@@ -128,6 +130,7 @@ struct GenReq {
     int pen_last_n = 64, pen_from = -1;
     bool has_image = false;
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    int loop_prompt_split = -1;   // GEN loop_prompt_split=0|1 (Loop4-HC; -1: not given, the start default)
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -174,6 +177,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "loop_prompt_split") r.loop_prompt_split = d != 0.0 ? 1 : 0;
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -272,7 +276,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     LineInput in;
     in.start();
     std::string line, err;
-    bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
+    int res_mode = 0;          // the Loop mode the resident state was built in: 0 the loop, 1 bypassed (stock), 2 Loop4-HC Prompt-Split (a request of
+                               // another mode reads its prompt again: a prompt cached in one mode is never reused by another)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
@@ -296,6 +301,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (q.loop_passes == 1) bypass = cfg.loop_passes >= 2;
             else if (q.loop_passes != cfg.loop_passes) { proto("ERR loop_passes: 1 or %d (the loaded --loop), got %d", cfg.loop_passes >= 2 ? cfg.loop_passes : 1, q.loop_passes); continue; }
         }
+        if (q.loop_prompt_split == 1 && !cfg.loop_l4) { proto("ERR loop_prompt_split: needs a Loop4-HC v3.0 adapter (--loop-adapter)"); continue; }
+        const bool split = !bypass && cfg.loop_l4 && (q.loop_prompt_split >= 0 ? q.loop_prompt_split == 1 : cfg.loop_prompt_split);
+        const int mode = bypass ? 1 : split ? 2 : 0;
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); continue; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); continue; }
@@ -315,12 +323,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         int start = 0;
         if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt
-        if (start > 0 && bypass != res_bypass) start = 0;
+        if (start > 0 && mode != res_mode) start = 0;
         if (start == 0) {
             E.reset();
             fed = 0;
         }
-        if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
+        if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_mode = mode; }
+        if (cfg.loop_l4) E.set_loop_prompt(split);   // Prompt-Split: the prompt's forwards at stock depth (decode below turns it off)
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
@@ -360,6 +369,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
 
         // ---- decode
+        if (cfg.loop_l4) E.set_loop_prompt(false);   // generated rows run the loop
         SpecStats sst;   // the drafts of this request (filled by the host cycle under a loop adapter)
         int made = 0;
         const char* finish = "length";

@@ -79,6 +79,8 @@ struct Q4Engine::Impl {
     std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
     bool loop_bypass = false;            // set_loop_bypass: the stock single pass
     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
+    float* loop_hist = nullptr;          // Loop4-HC: l4_slots() - 1 rows of [max_tokens, hc*D] (the kept layers' outputs on passes 0 .. T-2)
+    bool loop_prompt = false;            // Loop4-HC Prompt-Split: this forward reads prompt rows
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
     int32_t ple_ctx[2];
@@ -237,6 +239,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         for (int il = I.loop->core_start(); il < I.loop->core_end(); ++il)
             if (model.layers[il].ple.present) { err = "loop: core layer " + std::to_string(il) + " has a PLE block, which the extra passes would apply again"; return false; }
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
+        if (I.loop->l4() && !dalloc(&I.loop_hist, static_cast<size_t>(I.loop->l4_slots() - 1) * M * HD, "loop history", err)) return false;
         I.graphs = false;   // the decode graphs know nothing of the extra passes
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
@@ -268,6 +271,7 @@ void Q4Engine::destroy() {
     if (I.loop) { I.loop->destroy(); I.loop.reset(); }
     if (I.loop_anchor) { cudaFree(I.loop_anchor); I.loop_anchor = nullptr; }
     if (I.loop_mprev) { cudaFree(I.loop_mprev); I.loop_mprev = nullptr; }
+    if (I.loop_hist) { cudaFree(I.loop_hist); I.loop_hist = nullptr; }
     gpu::grouped_free(I.moe.gw);
     gpu::dense_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
@@ -290,6 +294,8 @@ void Q4Engine::destroy() {
 }
 
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
+void Q4Engine::set_loop_prompt(bool on) { p_->loop_prompt = on; }
+bool Q4Engine::loop_l4() const { return p_ && p_->loop && p_->loop->l4(); }
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
 bool Q4Engine::loop_core(int& lo, int& hi, int& passes) const {
     if (!p_ || !p_->loop) return false;
@@ -683,6 +689,44 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     if (!loop_run) {
         for (int il = 0; il < c.n_layers; ++il)
+            if (!run_layer(il)) return false;
+    } else if (I.loop->l4()) {
+        // Loop4-HC v3.0 (q4_loop.hpp): pass 0, then T - 1 extra core passes, each entered by the depth-attention entry over the anchor and every earlier
+        // pass's core exit, with the mixers after layers 15/19/23/27 over that layer's earlier passes; the coda reads the last exit.  Prompt-Split prompt
+        // rows (I.loop_prompt): the extra passes run from the anchor with no bridges (their state slots advance as the reference's do), the coda reads pass 0's exit.
+        LoopAdapter& LA = *I.loop;
+        const size_t hb = static_cast<size_t>(N) * HD * sizeof(float), row = static_cast<size_t>(opt.max_tokens) * HD;
+        const int T = LA.passes(), exit_tap = LA.n_taps() - 1;
+        const bool prompt = I.loop_prompt;
+        auto hist = [&](int tap, int pass) { return I.loop_hist + static_cast<size_t>(LA.l4_slot(tap, pass) - 1) * row; };
+        for (int il = 0; il < LA.core_end(); ++il) {
+            if (!run_layer(il)) return false;
+            if (il == LA.core_start() - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            const int tap = LA.l4_tap(il);
+            if (tap >= 0 && (!prompt || tap == exit_tap)) cudaMemcpyAsync(hist(tap, 0), I.h, hb, cudaMemcpyDeviceToDevice, s);
+        }
+        const float* prev[8] = {};
+        for (int p = 1; p < T; ++p) {
+            I.mix->set_pass(p);
+            if (prompt) cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+            else {
+                for (int k = 0; k < p; ++k) prev[k] = hist(exit_tap, k);
+                LA.entry4(p, I.loop_anchor, prev, I.h, N, s);
+            }
+            for (int il = LA.core_start(); il < LA.core_end(); ++il) {
+                if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+                const int tap = LA.l4_tap(il);
+                if (tap < 0 || prompt) continue;
+                if (LA.l4_has_mixer(il)) {
+                    for (int k = 0; k < p; ++k) prev[k] = hist(tap, k);
+                    LA.mixer4(il, p, I.h, prev, N, s);
+                }
+                if (p < T - 1) cudaMemcpyAsync(hist(tap, p), I.h, hb, cudaMemcpyDeviceToDevice, s);
+            }
+        }
+        I.mix->set_pass(0);
+        if (prompt) cudaMemcpyAsync(I.h, hist(exit_tap, 0), hb, cudaMemcpyDeviceToDevice, s);   // the coda reads pass 0's exit (m0)
+        for (int il = LA.core_end(); il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
     } else {
         // the owner's Loop (q4_loop.hpp): the stock pass over the prelude and the core, T - 1 extra core passes from the core's input state, then the coda
