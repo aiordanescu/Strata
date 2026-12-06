@@ -1548,6 +1548,9 @@ class StrataEngine:
                 keys += f" loop_cd_thinking={1 if lct else 0}"
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (strata-q4-lite --vision), one key each, in prompt order, ONE <|image_pad|> per picture in the ids
                 keys += " image=" + ling32_kind.encode_path(p)
+            lps = sampling.get("loop_prompt_split")              # Loop4-HC Prompt-Split (the engine says loop_format=loop4hc)
+            if isinstance(lps, bool):
+                keys += f" loop_prompt_split={1 if lps else 0}"
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
@@ -1661,6 +1664,9 @@ class StrataEngine:
         lct = sampling.get("loop_cd_thinking")
         if not split and isinstance(lct, bool):
             keys += f" loop_cd_thinking={1 if lct else 0}"
+        lps = sampling.get("loop_prompt_split")
+        if not split and isinstance(lps, bool):
+            keys += f" loop_prompt_split={1 if lps else 0}"
         # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
         for p in sampling.get("strata_hy4_images") or []:
             keys += " image=" + hy4_kind.encode_path(p)
@@ -6461,8 +6467,11 @@ class Service:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
                 sampling = {**(sampling or {}), "loop_passes": 1}
+        if (getattr(self.engine, "q4s_engine", False) is True and isinstance(sampling, dict) and "loop_prompt_split" in sampling
+                and (getattr(self.engine, "info", None) or {}).get("loop_format") != "loop4hc"):
+            sampling = {k: v for k, v in sampling.items() if k != "loop_prompt_split"}   # only a Loop4-HC engine takes it (others answer ERR)
         if getattr(self.engine, "q4s_engine", False) is True and isinstance(sampling, dict) and int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0) < 2:
-            sampling = {k: v for k, v in sampling.items() if k not in ("loop_passes", "loop_cd_omega", "loop_cd_thinking")}     # an engine without a loaded Loop (or older than 2eea8b18f1) answers ERR to these keys
+            sampling = {k: v for k, v in sampling.items() if k not in ("loop_passes", "loop_cd_omega", "loop_cd_thinking", "loop_prompt_split")}     # an engine without a loaded Loop (or older than 2eea8b18f1) answers ERR to these keys
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
