@@ -7,7 +7,9 @@ Jason Titus's looped adapter, [sliderforthewin/Looped-Qwen4-35B-A3B](https://hug
 (MIT, from [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)), in place of Strata's own Loop
 add-on. Stock behaviour without an adapter is unchanged, and Strata's own `strata_dual_coda_loop_v1` file still loads.
 
-Base: Niko1221/Strata **v0.2.27** (`117c554a8`). The adapter math is ported from our Talus fork
+Base: Niko1221/Strata `main` at `209be8e61` (v0.2.28 + 65 commits), rebased 2026-12-07; the branch on v0.2.27
+(`117c554a8`), where the checks and numbers below dated before 2026-12-07 were taken, is the tag
+`qwen4-titus-loop-pre-rebase`. The adapter math is ported from our Talus fork
 ([aiordanescu/talus-public](https://github.com/aiordanescu/talus-public), branch `strix`, `src/kernels/cuda/loop_adapter.cu`,
 `docs/LOOPED.md`), where the same adapter was validated on Strix Halo.
 
@@ -69,12 +71,12 @@ The tokenizer has to sit next to the pack (`tokenizer/`), or the setup in step 4
 
 ### 4. Set up the server (Strata's control app)
 
-Get the control app from the upstream v0.2.27 release. It brings its own Python and the OpenAI-compatible server:
+Get the control app from the upstream v0.2.28 release. It brings its own Python and the OpenAI-compatible server:
 
 ```sh
 mkdir -p ~/strata-control && cd ~/strata-control
-curl -fsSLO https://github.com/Niko1221/Strata/releases/download/v0.2.27/strata-control-0.1.74.4-linux-x86_64.tar.gz
-tar xzf strata-control-0.1.74.4-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-control-0.1.75.2-linux-x86_64.tar.gz
+tar xzf strata-control-0.1.75.2-linux-x86_64.tar.gz
 ```
 
 Run the setup once. It checks the card, converts the tokenizer and writes a run config:
@@ -249,7 +251,8 @@ Code: `engine/src/q4lite/q4_loop.{hpp,cu}` (loader + 4 kernels, one source for C
 | AMD RX 6900 XT (gfx1030), CachyOS, ROCm 7.13.0a20260515 wheels | **Run and measured** (below) |
 | NVIDIA RTX 5080 (sm_120), Windows 11, MSVC 19.51, CUDA 13.4.92 | **Run by cobra91** ([report](https://github.com/Niko1221/Strata/issues/8066#issuecomment-7444568874), 2026-12-05): clean build with `-DQ4LITE_CUDA_ARCH="89;120"`; Compact pack + PLE Q4, int8 KV, Titus T=3: `730 tensors read, 0 unread`; the drafter under the loop is exact, `12 / 12` (`prompts12.ids`, plain 50.6 → 84.2 tok/s, x1.66) and `8 / 8` (`pthink8.ids`, 50.6 → 94.6 tok/s, x1.87) with the commands under [Check a build yourself](#check-a-build-yourself-about-five-minutes). Not checked there: stock parity against the release, the server path. |
 | Other NVIDIA (sm_86 / sm_89; Linux, CUDA 12.9) | **Compiled only** here (`check_q4lite_cuda.sh`); not run. `--loop-mtp off` turns the drafter under the loop off. |
-| Other AMD (gfx11 / gfx12 / gfx1151) | Same source, not built or run here |
+| AMD Strix Halo (gfx1151), Fedora 44, TheRock ROCm 7.14.1 | **Run** with this adapter and with Loop4-HC ([LOOP4HC.md](LOOP4HC.md)); the drafter under the loop exact after the 2026-12-07 rebase |
+| Other AMD (gfx11 / gfx12) | Same source, not built or run here |
 | Mac (Metal) | Not affected (separate engine, unchanged) |
 
 ## Checks (RX 6900 XT, Balanced pack + PLE Q8_0, int8 KV, 128K context, 2026-12-04 and 12-05)

@@ -9,8 +9,13 @@ and Strata's own Loop file. The same port lives in our Talus fork
 share their bridge kernels file for file (`engine/src/q4lite/loop4hc_bridge.cuh` here,
 `src/kernels/cuda/loop4hc_bridge.cuh` there).
 
-Experimental. Built and run for AMD Strix Halo (gfx1151, 128 GB unified memory); the CUDA build of these sources has
-not been compiled or run.
+Experimental. Built and run on AMD Strix Halo (gfx1151, 128 GB unified memory). gmoroz built it for CUDA and ran it
+on an RTX 5090 Laptop (sm_120, CUDA 13.4): kernel parity 33 of 33, Uniform and Prompt-Split T=3 up to 205K tokens
+([report](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7482968331), at `50b4006c2`).
+
+Base: Niko1221/Strata `main` at `209be8e61` (v0.2.28 + 65 commits, 2026-12-05), rebased 2026-12-07. The branch as it
+was on v0.2.27 is the tag `qwen4-titus-loop-pre-rebase` (`50b4006c2`); gmoroz's CUDA numbers and the checks dated
+2026-12-06 below were taken there. [After the rebase](#after-the-rebase-2026-12-07) has the re-run.
 
 ## Use it
 
@@ -34,6 +39,14 @@ strata-q4-lite --serve --model Qwen4-35B-A3B-Balanced.strata --ple-gguf Qwen4-35
 - The run config, as for Titus's adapter: the flags in `args`, `qwen4_loop` = the adapter path (the server drops loop
   flags without it), and `STRATA_Q4_LOOP_MTP_FILE=<MTP.strata>` in `env` for the MTP drafter under the loop.
 - LoopCD (`loop_cd_omega`) is not ported to this engine (Talus has it); a sidecar with a nonzero omega is refused.
+- Outside `--serve`, `--loop-prompt-split on` applies to the `--ids` / `--ids-file` / `--prompts` runs too: the prompt
+  at stock depth, the generated tokens at T, with or without `--mtp`. The run prints `loop4hc: prompt split on|off`.
+  (Before `dc3f98203` the flag was accepted there and ignored, so the prompt ran Uniform: found by gmoroz, #8347.)
+  `tools/loop4hc/check_prompt_split_cli.sh` checks it: greedy CLI runs with the split on and off must give the same
+  tokens as `--serve` with `loop_prompt_split=1` and `=0`.
+- Prompt chunk on CUDA: upstream sizes it by the card (1024 tokens on 20 GiB and up, 512 on 14 to 20, 256 below; HIP
+  1024), and the MTP drafter's plan may lower it. `--chunk N` sets it; a bigger chunk reads long prompts much faster
+  when the card has room. The old v0.2.27 base used 256 on every CUDA card, which is why gmoroz ran with `--chunk 1024`.
 
 The engine's start line: `q4lite: loop Loop4-HC v3.0 T=3 (trained 4) core=[12,28) entry rank 128, mixers after
 15,19,23,27 (rank 128), query 64, 76 tensors read, 0 unread, sidecar loop4hc_v30_qwen4_35b_zero_lora_fp32.json`, and
@@ -116,10 +129,50 @@ the drafter's speed-up the loop gets (stock's window graphs vs the host cycle; c
 by 80+ % draft acceptance), so compare the looped rows with each other. Prompt-Split reads prompts about as fast as
 Uniform: the prompt still runs all three passes (only the bridges are skipped).
 
-Not checked: a CUDA build of these sources; the RX 6900 XT (gfx1030) build with this adapter; an end-to-end logit
-comparison against `vllm_loop4hc`; T other than 3 on the model; the BF16 sidecar on the model.
+### After the rebase (2026-12-07)
+
+Same box, pack and adapter; the engine at `dc3f98203` on upstream `main` `209be8e61`, built with
+`tools/qwen4-titus/build_q4lite_gfx1151.sh`. Raw results: aiordanescu/llm_testing `bench/loop4hc/results/rebase-20261207/`.
+
+- **Every commit builds** for gfx1151 (the five that touch the engine were built one by one).
+- **Kernel parity**: 33 of 33 within 1e-3 (worst 4.8e-6); the deliberately broken build fails, as before.
+- **Stock = upstream**: without an adapter, greedy ids on 4 of the `prompts12.ids` prompts (64 tokens) are
+  byte-identical between this branch and upstream `main` built the same way.
+- **Prompt-Split outside `--serve`**: `check_prompt_split_cli.sh` fails on the old build (the CLI ignored the flag)
+  and passes on this one: CLI on = serve `loop_prompt_split=1`, CLI off = serve `=0`, 48 greedy tokens.
+- **MTP drafter under the loop** (`--prompts prompts12.ids --gen 128 --mtp`, plain greedy vs drafted): 12 of 12 prompts
+  identical for Titus T=3, Loop4-HC Uniform T=3 and Loop4-HC Prompt-Split T=3 (`--loop-prompt-split on`, the CLI
+  path the fix changed); plain 24.5 to 26.4 tok/s, drafted 37.2 to 39.6 (x1.50 to x1.53).
+- **Upstream's Python checks** (the `py-serve`, `py-tools` and `py-tests` steps of `python tools/check`, Linux,
+  Python 3.12, both trees unpacked from `git archive`): this branch fails 1 + 2 + 17 tests, upstream `main` 1 + 2 + 18,
+  and every failure here fails on `main` too (git-checkout, packaging and container tests). `tools/test_settings_register.py`
+  needed the branch's four engine settings registered (`terminal/data/settings-register.json`); it passes now.
+
+Speed, one stream, the MTP drafter on, through Strata's server (tok/s; decode = 512-token greedy answers with the loop
+forced by `loop_passes: 3`; prompt = a fresh prompt of ~4.5K and ~37K tokens with a fact in the middle, found in
+every run):
+
+| Run | decode code | decode prose | prompt ~4.5K | prompt ~37K |
+|---|---:|---:|---:|---:|
+| stock, v0.2.27 base | 43.7 | 43.3 | 409 | 394 |
+| **stock, rebased** | **71.3** | **50.0** | **743** | **693** |
+| Loop4-HC Uniform T=3, v0.2.27 base | 41.2 | 28.6 | 223 | 216 |
+| **Loop4-HC Uniform T=3, rebased** | **41.3** | **27.1** | **402** | **376** |
+| Loop4-HC Prompt-Split T=3, v0.2.27 base | 41.7 | 27.3 | 231 | 223 |
+| **Loop4-HC Prompt-Split T=3, rebased** | **42.7** | **29.4** | **429** | **401** |
+
+Upstream's newer base reads prompts about 1.8 times as fast here, looped or not. Stock decode gains too because
+upstream now runs the MTP drafter in `--serve` on HIP (its verify-window graphs on one stream; before, the drafter was
+loaded but stock drafted nothing on this box). Looped decode is unchanged: it runs the host verify cycle, as before.
+Memory: ~48 GiB used stock and ~49 GiB with the adapter (27 and 29 before): upstream now locks the 20.3 GiB PLE table in
+RAM when the budget allows.
+
+Not checked: the RX 6900 XT (gfx1030) build with this adapter; an end-to-end logit comparison against `vllm_loop4hc`;
+T other than 3 on the model; the BF16 sidecar on the model; a CUDA build after the rebase (gmoroz's run was on the
+v0.2.27 base).
 
 ## Credits
 
-0xBakeer (the adapter, `loop4hc/modules.py`, `vllm_loop4hc`), gmoroz (the request, #8347), Jason Titus and alesha-pro
+0xBakeer (the adapter, `loop4hc/modules.py`, `vllm_loop4hc`), gmoroz (the request, the CUDA run and the Prompt-Split
+bug, #8347), Jason Titus and alesha-pro
 (the looped-Qwen line this builds on), Niko1221 (Strata).
