@@ -13,7 +13,7 @@
 //   --loop-adapter FILE --loop-passes T --mtp MTP.strata [--loop-mtp on|off]   the drafter under a loop adapter (on by default; off, or STRATA_Q4_LOOP_MTP=0: the drafter is dropped while
 //                                       the loop runs, as before).  STRATA_Q4_LOOP_MTP_FILE=MTP.strata: the drafter file of a looped start whose --mtp did not arrive (a server that filters flags)
 //   --loop-adapter loop4hc_v30_..._fp32.safetensors --loop-passes T [--loop-prompt-split on|off]   Loop4-HC v3.0 (q4_loop.hpp); Prompt-Split: the prompt at stock depth,
-//                                       generation at T (a request's loop_prompt_split=0|1 overrides the default)
+//                                       generation at T, for --serve (a request's loop_prompt_split=0|1 overrides the default) and the --ids / --ids-file / --prompts runs
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -715,11 +715,16 @@ int main(int argc, char** argv) {
         long plain_toks = 0, spec_toks = 0;
         SpecStats tot;
         tot.K = o.spec;
+        // Loop4-HC Prompt-Split (--loop-prompt-split on): the prompt's forwards at stock depth, the generated rows at T, as `--serve` does per request (q4_serve.hpp).
+        // The plain run sets it around its prefill; spec_generate_* turn it off after theirs (q4_mtp.cu), so it is set again before each of them.
+        const bool prompt_split = o.loop_prompt_split && eng.loop_l4();
+        if (eng.loop_l4()) std::printf("loop4hc: prompt split %s (--loop-prompt-split)\n", prompt_split ? "on: the prompt at stock depth, generation at T" : "off: prompt and generation at T");
         for (size_t pi = 0; pi < plist.size(); ++pi) {
             const std::vector<int>& ids = plist[pi];
             std::vector<int> out, sout;
             // plain greedy (device argmax, CUDA-graph decode)
             eng.reset();
+            eng.set_loop_prompt(prompt_split);
             auto t0 = std::chrono::steady_clock::now();
             int cur = -1;
             size_t done = 0;
@@ -730,6 +735,7 @@ int main(int argc, char** argv) {
                 if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 done += n;
             }
+            eng.set_loop_prompt(false);   // generated rows run the loop
             const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (eo.profile) eng.profile_report(true);
             auto t1 = std::chrono::steady_clock::now();
@@ -752,6 +758,7 @@ int main(int argc, char** argv) {
             if (eo.profile) eng.profile_report(true);
             auto t2 = std::chrono::steady_clock::now();
             const bool sampled = o.temp > 0.0f || o.spec_host;
+            eng.set_loop_prompt(prompt_split);   // (spec_generate_* read the prompt again, then turn it off)
             if (sampled) {
                 SpecSampling sp;
                 sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
