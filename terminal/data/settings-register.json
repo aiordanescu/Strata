@@ -55899,6 +55899,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROMPT_ATTN_RDNA2",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1498,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RDNA2_GFX1030.md:24",
+    "docs/RDNA2_GFX1030.md:26",
+    "docs/RDNA2_GFX1030.md:40",
+    "docs/RDNA2_GFX1030.md:54",
+    "docs/RDNA2_GFX1030.md:56",
+    "README.md:40"
+   ],
+   "first_commit": "bce63bafe9",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "bce63bafe9",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on gfx103x (RDNA2) with int8 KV: =1 runs the prompt attention kernel from Strata PR #3381 (Vop3p, via unixyo), generalized to 8 query heads per KV head; +2-3% prompt speed on an RX 6900 XT, not bit-exact, so off by default. docs/RDNA2_GFX1030.md (fork branch qwen4-titus-loop).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PROMPT_ATTN_V1",
    "backends": [
     "cuda-hip",
@@ -57802,6 +57842,124 @@
    "status": "opt-in",
    "owner": "q4lite",
    "note": "strata-q4-lite CUDA: set to keep CUDA's lazy kernel-module loading; by default main() sets CUDA_MODULE_LOADING=EAGER (unless the user set it), which removes ~80 ms of first-use loading from the first prompt batches.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_LOOP_EXPERT_WEIGHT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 506,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 506,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_TITUS_LOOP.md:188"
+   ],
+   "first_commit": "faf703a64f",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "faf703a64f",
+   "last_date": "2026-12-07",
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite with a loop adapter: the factor the core layers' expert scores are multiplied by before the hottest experts are placed on the card (same as --loop-expert-weight; default T while a loop adapter is loaded, 1 = the file's order). For a server that filters flags.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_LOOP_MTP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 305,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:92",
+    "docs/QWEN4_TITUS_LOOP.md:115",
+    "docs/QWEN4_TITUS_LOOP.md:176",
+    "docs/QWEN4_TITUS_LOOP.md:186",
+    "docs/QWEN4_TITUS_LOOP.md:265"
+   ],
+   "first_commit": "485e1f6df8",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "485e1f6df8",
+   "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: 0/off drops the MTP drafter while a loop adapter runs (same as --loop-mtp off; the rule before the host verify cycle). Default: the drafter stays on under the loop.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_LOOP_MTP_FILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 309,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:35",
+    "docs/QWEN4_TITUS_LOOP.md:121",
+    "docs/QWEN4_TITUS_LOOP.md:173",
+    "docs/QWEN4_TITUS_LOOP.md:187"
+   ],
+   "first_commit": "485e1f6df8",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "485e1f6df8",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: the MTP.strata file for a looped start whose --mtp did not arrive (a server that filters flags out of a looped start); read only with a loop adapter and no --mtp.",
    "retire_after": "",
    "retired_in": ""
   },
