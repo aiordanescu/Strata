@@ -2012,6 +2012,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
             }
             done += n;
         }
+        eng.set_loop_prompt(false);   // Loop4-HC Prompt-Split (when the caller set it): the prompt was read at stock depth, the generated rows run the loop
         const auto t_start = clk::now();
         std::vector<int> seq(prompt, prompt + P);
         seq.push_back(cur);
@@ -2044,6 +2045,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         if (!mtp.step(eng.streams_dev(), nt.data(), n, done, last ? &d[0] : nullptr, err)) return false;
         done += n;
     }
+    eng.set_loop_prompt(false);   // Loop4-HC Prompt-Split (when the caller set it): the generated rows run the loop
     const auto t_start = clk::now();
     int win[16];
     while (static_cast<int>(out.size()) < gen) {
@@ -2116,6 +2118,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
         }
         done += n;
     }
+    eng.set_loop_prompt(false);   // Loop4-HC Prompt-Split (when the caller set it): the generated rows run the loop
     const auto t_start = clk::now();
     seq.push_back(cur);
     out.push_back(cur);
