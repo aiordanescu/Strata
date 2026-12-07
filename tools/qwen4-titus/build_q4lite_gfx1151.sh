@@ -4,8 +4,9 @@
 #
 #   ROCM_SDK=/path/to/therock/install tools/qwen4-titus/build_q4lite_gfx1151.sh [OUT_DIR]     (default build-q4lite-gfx1151)
 #
-# Pins (what this branch was built and measured with on strix, 2026-12-06):
-#   base:  Niko1221/Strata v0.2.27 (117c554a849ee34b46be7055de552d32fb1aa2b1) + this branch
+# Pins (what this branch was built and measured with on strix, 2026-12-07):
+#   base:  Niko1221/Strata main 209be8e612f987e3f1ccb76f74e2dd16368106eb (v0.2.28 + 65 commits) + this branch
+#          (2026-12-06: v0.2.27 117c554a8, tag qwen4-titus-loop-pre-rebase)
 #   ROCm:  TheRock 7.14.1 for gfx1151 (the SDK root holds include/, lib/, lib/llvm/bin/clang++; the same install the
 #          strata-looped / talus-strix images on strix use)
 #   host:  Fedora 44 (strix), built in ubuntu:24.04 (build-essential, cmake, ninja) with the SDK mounted read-only
