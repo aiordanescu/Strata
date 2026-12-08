@@ -79,6 +79,10 @@ public:
     void entry4(int pass, const float* anchor, const float* const* exits, float* h, int N, cudaStream_t s);
     // h [N, hc*D] = the mixer after core layer il on extra pass `pass` (in place); taps[k] = layer il's output on pass k (k < pass)
     void mixer4(int il, int pass, float* h, const float* const* taps, int N, cudaStream_t s);
+    // the bridges' 1..4-row kernels (loop4hc_bridge_fast.cuh) and the transposed low-rank B: on unless STRATA_Q4_L4_FAST=0; the same bits either way.
+    // prefer_l4_fast(false) before load(): the kernels as before (tools/loop4hc/parity_test.cu compares the two)
+    void prefer_l4_fast(bool on) { l4_fast_pref_ = on; }
+    bool l4_fast() const { return l4_fast_; }
 
     // ---- the v3 format (alesha-v3 / Titus)
     bool v3() const { return v3_; }
@@ -123,6 +127,8 @@ private:
     Bridge4 l4ent_;
     std::vector<Bridge4> l4mix_;            // [core layer]; a == nullptr: no mixer after that layer
     float* d_st_ = nullptr;                 // [max_tokens, hc*D]: the depth attention's s
+    float* d_l4f_ = nullptr;                // loop4hc_fast::scratch_floats(hc): the fast path's scales and queries
+    bool l4_fast_ = false, l4_fast_pref_ = true;
     bool load_l4(const std::string& path, std::ifstream& f, const void* tensors, uint64_t data0, int passes, int D, int hc, int n_layers, int max_tokens, int device, std::string& err);
     void bridge4(const Bridge4& b, bool entry, int pass, const float* base, const float* const* prev, float* out, int N, cudaStream_t s);
 };
