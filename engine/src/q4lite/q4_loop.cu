@@ -1,12 +1,14 @@
 // src/q4lite/q4_loop.cu - see q4_loop.hpp.  Self-contained: a safetensors reader (BF16 -> fp32), the weights on the device and five small kernels.
 #include "q4_loop.hpp"
 #include "loop4hc_bridge.cuh"   // Loop4-HC's depth-attention bridges (shared with our Talus fork)
+#include "loop4hc_bridge_fast.cuh"   // their 1..4-row path (Strata only), the same bits
 
 #include "strata/ling32/ling32_json.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -223,6 +225,28 @@ __global__ void k_proj_b_tile(const float* __restrict__ tmp, const float* __rest
     for (int i = 0; i < nt; ++i) d[static_cast<size_t>(t0 + i) * out + j] = acc[i];
 }
 
+// k_proj_b_tile with B stored transposed, bt [rank, out] (Loop4-HC): thread j reads bt[r * out + j], so a warp's loads are one
+// line (B [out, rank] gave every thread its own 512-byte row); the same sums in the same order, so the same bits.
+//     grid (ceil(out / kBtThreads), ceil(N / kTok)), block kBtThreads
+constexpr int kBtThreads = 64;
+__global__ void __launch_bounds__(kBtThreads) k_proj_bt_tile(const float* __restrict__ tmp, const float* __restrict__ bt, float* __restrict__ d, int out, int rank, int N) {
+    __shared__ float st[kTok * kMaxRank];
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * kTok, nt = min(kTok, N - t0);
+    for (int i = threadIdx.x; i < nt * rank; i += blockDim.x) st[i] = tmp[static_cast<size_t>(t0) * rank + i];
+    __syncthreads();
+    if (j >= out) return;
+    float acc[kTok];
+#pragma unroll
+    for (int i = 0; i < kTok; ++i) acc[i] = 0.0f;
+#pragma unroll 8
+    for (int r = 0; r < rank; ++r) {
+        const float bv = bt[static_cast<size_t>(r) * out + j];
+#pragma unroll
+        for (int i = 0; i < kTok; ++i) acc[i] += st[i * rank + r] * bv;
+    }
+    for (int i = 0; i < nt; ++i) d[static_cast<size_t>(t0 + i) * out + j] = acc[i];
+}
+
 // one block per (stream, token):  ENTRY: out = b + g1 * (ns * sh - b) + g2 * d * ds;  MIXER: out = b + g1 * b + g2 * d * ds
 //   b = the anchor (entry) or h (mixer);  sh = rms(b) [/ rms(ns) when s_hat_rms];  ds = rms(b) / rms(d) when delta_rms, else 1.
 // `out` may alias `base` (each thread rewrites only what it read).     grid (hc, N)
@@ -281,7 +305,8 @@ void LoopAdapter::destroy() {
     tap_mask_ = 0;
     l4ent_ = Bridge4{};
     l4mix_.clear();
-    d_st_ = nullptr;
+    d_st_ = d_l4f_ = nullptr;
+    l4_fast_ = false;
 }
 
 // ---- Loop4-HC v3.0 (see q4_loop.hpp; the depth attention and the combine are loop4hc_bridge.cuh, shared with Talus)
@@ -378,6 +403,10 @@ bool LoopAdapter::load_l4(const std::string& path, std::ifstream& f, const void*
     core_start_ = c0; core_end_ = c1; coda_n_ = 0;
     passes_ = passes; D_ = D; hc_ = hc; n_layers_ = n_layers; max_tokens_ = max_tokens; device_ = device;
     l4_ = true;
+    {   // the fast bridge path (loop4hc_bridge_fast.cuh + B transposed); STRATA_Q4_L4_FAST=0: the kernels as before 2026-12-08 (same bits, slower)
+        const char* e = std::getenv("STRATA_Q4_L4_FAST");
+        l4_fast_ = l4_fast_pref_ && !(e && e[0] == '0') && D % loop4hc::kThreads == 0 && D % (loop4hc::kQParts * loop4hc_fast::kAhead) == 0 && D * loop4hc_fast::kMaxRows <= 8192;
+    }
     LP_CK(cudaSetDevice(device), err);
     auto read = [&](const std::string& name, std::vector<float>& out) -> bool {
         const TInfo& t = T.at(name);
@@ -415,7 +444,13 @@ bool LoopAdapter::load_l4(const std::string& path, std::ifstream& f, const void*
             if (!(b.norm2 = up(v, err))) return false;
         }
         if (!read(p + (entry ? "entry_a" : "mix_a"), v) || !(b.a = up(v, err))) return false;
-        if (!read(p + (entry ? "entry_b" : "mix_b"), v) || !(b.b = up(v, err))) return false;
+        if (!read(p + (entry ? "entry_b" : "mix_b"), v)) return false;
+        if (l4_fast_) {   // B [hd, rank] -> [rank, hd] for k_proj_bt_tile
+            std::vector<float> bt(v.size());
+            for (int64_t j = 0; j < HD; ++j) for (int r = 0; r < b.rank; ++r) bt[static_cast<size_t>(r) * HD + j] = v[static_cast<size_t>(j) * b.rank + r];
+            v.swap(bt);
+        }
+        if (!(b.b = up(v, err))) return false;
         if (!read(p + "q_pass_emb", qpe) || !read(p + "q_rem_emb", qre) || !read(p + (entry ? "anchor_logit_bias" : "self_logit_bias"), sb0) || !read(p + "slot_bias", sb)) return false;
         const char* gn[2] = {entry ? "g_open" : "g_state", entry ? "g_mix" : "gamma"};
         std::vector<float> gb[2], gp[2], gr[2];
@@ -457,11 +492,15 @@ bool LoopAdapter::load_l4(const std::string& path, std::ifstream& f, const void*
     allocs_.push_back(d_st_);
     LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_tmp_), static_cast<size_t>(max_tokens) * kMaxRank * sizeof(float)), err);
     allocs_.push_back(d_tmp_);
+    if (l4_fast_) {
+        LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_l4f_), loop4hc_fast::scratch_floats(hc) * sizeof(float)), err);
+        allocs_.push_back(d_l4f_);
+    }
     std::string ml;
     for (int l : mixer_layers) ml += (ml.empty() ? "" : ",") + std::to_string(l);
     char buf[400];
-    std::snprintf(buf, sizeof buf, "loop Loop4-HC v3.0 T=%d (trained %d) core=[%d,%d) entry rank %d, mixers after %s (rank %d), query %d, %zu tensors read, 0 unread, sidecar %s",
-                  passes, tp, c0, c1, er, ml.c_str(), mr, qd, want.size(), side.substr(side.rfind('/') + 1).c_str());
+    std::snprintf(buf, sizeof buf, "loop Loop4-HC v3.0 T=%d (trained %d) core=[%d,%d) entry rank %d, mixers after %s (rank %d), query %d, %zu tensors read, 0 unread, sidecar %s%s",
+                  passes, tp, c0, c1, er, ml.c_str(), mr, qd, want.size(), side.substr(side.rfind('/') + 1).c_str(), l4_fast_ ? "" : ", bridge kernels as before (STRATA_Q4_L4_FAST=0)");
     summary_ = buf;
     return true;
 }
@@ -475,14 +514,16 @@ void LoopAdapter::bridge4(const Bridge4& b, bool entry, int pass, const float* b
     a.q_proj = b.q_proj; a.k_proj_t = b.k_proj_t; a.q_hor = b.q_hor[pi]; a.bias = b.bias[pi]; a.norm_w = b.norm1;
     a.s_out = d_st_; a.ns_out = d_ns_;
     a.n = N; a.D = D_; a.hc = hc_; a.eps = 1e-6f;
-    loop4hc::launch_depth_attn(a, s);
+    if (l4_fast_ && loop4hc_fast::supports(a)) loop4hc_fast::launch_depth_attn(a, d_l4f_, d_na_, s);   // w in d_na_: the entry's norm_a writes it after
+    else loop4hc::launch_depth_attn(a, s);
     if (entry) {
         k_gnorm<<<dim3(hc_, N), kTG, 0, s>>>(base, b.norm2, d_na_, D_, hc_, 1e-6f);
         k_proj_a_tile<<<dim3(b.rank, (N + kTok - 1) / kTok), kTG, 0, s>>>(d_ns_, d_na_, b.a, 2 * hd, d_tmp_, hd, b.rank, N);
     } else {
         k_proj_a_tile<<<dim3(b.rank, (N + kTok - 1) / kTok), kTG, 0, s>>>(d_ns_, nullptr, b.a, hd, d_tmp_, hd, b.rank, N);
     }
-    k_proj_b_tile<<<dim3((hd + 255) / 256, (N + kTok - 1) / kTok), 256, 0, s>>>(d_tmp_, b.b, d_na_, hd, b.rank, N);   // delta into d_na_
+    if (l4_fast_) k_proj_bt_tile<<<dim3((hd + kBtThreads - 1) / kBtThreads, (N + kTok - 1) / kTok), kBtThreads, 0, s>>>(d_tmp_, b.b, d_na_, hd, b.rank, N);   // delta into d_na_
+    else k_proj_b_tile<<<dim3((hd + 255) / 256, (N + kTok - 1) / kTok), 256, 0, s>>>(d_tmp_, b.b, d_na_, hd, b.rank, N);
     loop4hc::launch_combine(base, d_st_, d_na_, b.g1[pi], b.g2[pi], out, nullptr, N, D_, hc_, 1e-6f, s);
 }
 
