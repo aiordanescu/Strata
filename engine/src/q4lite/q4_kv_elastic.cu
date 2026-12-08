@@ -84,7 +84,9 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
         // free card memory first (a big card holds every expert and still has room: Compact at 1M context needs 11.5 GiB of KV, its experts are 8.2 GiB), keeping 1 GiB for what the
         // run allocates later; only the rest comes out of the expert prefix (the cards with less than that spare behave exactly as before)
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > kDriverKeepBytes) {
+        // tests: STRATA_Q4_TEST_KV_FROM_EXPERTS=1 takes every chunk from the expert prefix, as on a full card (a unified-memory box never runs short of free card memory)
+        static const bool from_experts = [] { const char* v = std::getenv("STRATA_Q4_TEST_KV_FROM_EXPERTS"); return v != nullptr && v[0] == '1'; }();
+        if (!from_experts && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > kDriverKeepBytes) {
             const int64_t can = static_cast<int64_t>((fr - kDriverKeepBytes) / I.gran);
             for (int64_t i = 0, n = std::min<int64_t>(total_delta, can); i < n; ++i) {
                 const unsigned long long c = core::vmm_chunk_new();
