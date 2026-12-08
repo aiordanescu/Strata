@@ -11,7 +11,9 @@ share their bridge kernels file for file (`engine/src/q4lite/loop4hc_bridge.cuh`
 
 Experimental. Built and run on AMD Strix Halo (gfx1151, 128 GB unified memory). gmoroz built it for CUDA and ran it
 on an RTX 5090 Laptop (sm_120, CUDA 13.4): kernel parity 33 of 33, Uniform and Prompt-Split T=3 up to 205K tokens
-([report](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7482968331), at `50b4006c2`).
+([report](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7482968331), at `50b4006c2`), then again on the
+rebased branch ([report](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7510042321), at `322098453`;
+see [CUDA rerun follow-up](#cuda-rerun-follow-up-2026-12-08)).
 
 Base: Niko1221/Strata `main` at `209be8e61` (v0.2.28 + 65 commits, 2026-12-05), rebased 2026-12-07. The branch as it
 was on v0.2.27 is the tag `qwen4-titus-loop-pre-rebase` (`50b4006c2`); gmoroz's CUDA numbers and the checks dated
@@ -168,8 +170,61 @@ Memory: ~48 GiB used stock and ~49 GiB with the adapter (27 and 29 before): upst
 RAM when the budget allows.
 
 Not checked: the RX 6900 XT (gfx1030) build with this adapter; an end-to-end logit comparison against `vllm_loop4hc`;
-T other than 3 on the model; the BF16 sidecar on the model; a CUDA build after the rebase (gmoroz's run was on the
-v0.2.27 base).
+T other than 3 on the model; the BF16 sidecar on the model.
+
+### CUDA rerun follow-up (2026-12-08)
+
+gmoroz reran `322098453` on the RTX 5090 Laptop (24 GB; Balanced + PLE Q8_0, `--ple-io direct`, `--max-ctx 220000`,
+default fp16 KV, `--ids-file`, 32 tokens): the T=1 prompt gap to upstream is gone, and three questions.
+
+**Prompt-Split prefill costs what Uniform's does (expected).** As in `vllm_loop4hc`, a prompt row still runs all T
+passes, so each extra pass's attention KV and GDN state exist for the generated tokens, which run every pass, to read;
+only the bridges are skipped. Prefill is therefore about T passes of the core (16 of 40 layers): on this box 8.4 s vs
+9.0 s at 3.9K and 589 s vs 597 s at 204.8K (stock 306 s). Prompt-Split changes what the prompt's logits and the
+coda see, not the work. A prompt at stock cost needs the "State-Fork" of the reference's `loop4hc/eval_batch.py` (copy
+pass 0's caches into the extra passes after the prompt); `vllm_loop4hc` does not do that, the extra passes' state then
+differs from a run that computed them, and it is not implemented here. Nothing of the split reaches decode (the flag is
+cleared before the first generated token on the `--serve`, plain CLI and drafted CLI paths): plain decode at 3.9K is
+24.1 (Uniform) vs 23.9 tok/s (Prompt-Split) over 256 tokens. With the MTP drafter the two modes write different text,
+so acceptance and drafted speed differ (42.9 vs 38.4 tok/s here); over 32 tokens that is a handful of rounds.
+
+**Host memory at load (fixed, `4d9a08470`).** Upstream's elastic tier (`--elastic`, the default on a discrete card)
+pinned, at load, a host copy of every expert the KV could take from the card: the KV of the whole `--max-ctx`. The
+loop's extra passes have their own attention KV (18 slots instead of 10), so at `--max-ctx 220000` with fp16 KV that
+is 7.59 GiB of KV instead of 4.22, nearly all of it pinned before the first prompt. Now only the experts that do not
+fit the card are pinned at load, and the rest of that home is pinned (in steps of at least 512 MiB) when the KV takes
+chunks; the RAM budget and the PLE decision still count all of it. `STRATA_Q4_ELASTIC_PIN_HOME=1` restores pinning it
+all at load. Checked on this box with `--elastic on --vram-budget 17` (17 GiB of experts on the card, 1.2 GiB in
+pinned RAM, about a 24 GB card), gmoroz's flags otherwise, RSS sampled every 0.5 s:
+
+| Run | RSS before | RSS after |
+|---|---:|---:|
+| stock, 3.9K prompt | 5.77 GiB | 1.71 GiB |
+| Loop4-HC Uniform T=3, 3.9K prompt | 9.02 GiB | 1.71 GiB |
+| Loop4-HC Uniform T=3, 19.9K prompt, the KV taking its chunks from the experts | 9.23 GiB | 2.71 GiB peak (2.20 in the first 15 s) |
+
+Greedy ids identical before and after (stock, Uniform, Prompt-Split; with the KV taking chunks from the experts via the
+test hook `STRATA_Q4_TEST_KV_FROM_EXPERTS=1`; with `PIN_HOME=1`); MTP plain = drafted on the 19.9K prompt. (Running
+these in a container needs `--ulimit nofile=65536`: ROCm's VMM holds a file descriptor per 2 MiB chunk.)
+
+**The drafter under the loop on a card the pack does not fit (fixed, `37d04853e`).** Found while checking the above:
+without the packed S8 copies (built only when every expert is on the card) a single-token forward reads each
+hyper-connection through a fused file-form kernel that runs at one row only, and the drafter's 3-row verify window
+took the unfused path, whose arithmetic differs. With 1.2 GiB of experts in pinned RAM, plain greedy and drafted
+differed on 1 of 12 prompts (Uniform) and 2 of 12 (Prompt-Split), on the old build too; with every expert on the card,
+or `STRATA_Q4_D_S8F=0`, 12 of 12. The loop's verify window now runs that kernel row by row: 12 of 12 in both modes.
+It costs the drafter there (verify 60 -> 66 ms per round, drafted 35.6 -> 32.5 tok/s on those prompts, plain 24.6).
+Plain decode, the stock graph windows and packs that fit the card take the same paths as before.
+
+**Decode at 205K, T=3: this branch 12.6 tok/s vs 19.6 for gmoroz's own port on his card (not reproduced here; most
+likely card residency).** On this box (unified memory, every expert resident) 204.8K costs looped decode little: stock 40.3, Uniform 22.0, Prompt-Split
+20.7 tok/s (32 tokens; at 3.9K: 43.7 / 23.8 / 23.6). On a 24 GB card the KV is carved out of the expert prefix as
+the context grows: at 205K with fp16 KV that is ~7.1 GiB at T=3 against ~3.9 GiB at T=1, so about 3 GiB more of the
+experts (a sixth of the Balanced pack's 18.2 GiB) are read from pinned RAM over PCIe at T=3, and the core's experts are
+read three times per token. That fits a looped run losing much more at 205K than the ~1.8x the extra passes cost
+(45.9 -> 12.6 tok/s). Not verified on NVIDIA. What would show it: the `KV grows ... taken from the experts` lines and
+the `usage tracking: ... % of the routed experts were on the card` line at exit, from both ports, and a run with
+`--kv int8` (half the KV).
 
 ## Credits
 

@@ -502,7 +502,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (219)
+## Switches that go back to earlier behaviour (220)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -675,6 +675,7 @@ version made it the default.
 | `STRATA_Q4_D_S8F` | on / off | NVIDIA and AMD | v0.2.28 | - |
 | `STRATA_Q4_D_WIN` | on / off | NVIDIA and AMD | v0.2.28 | - |
 | `STRATA_Q4_ELASTIC_KEEP` | on / off | AMD | v0.2.28 | - |
+| `STRATA_Q4_ELASTIC_PIN_HOME` | on / off | NVIDIA and AMD | - | [LOOP4HC.md](LOOP4HC.md) |
 | `STRATA_Q4_GRAPH` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_HIP_NO_CHUNK` | on / off | AMD | v0.2.26 | - |
 | `STRATA_Q4_LOOP_MTP` | on / off | NVIDIA and AMD | - | [LOOP4HC.md](LOOP4HC.md), [QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md) |

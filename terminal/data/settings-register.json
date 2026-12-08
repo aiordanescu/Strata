@@ -57640,6 +57640,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_ELASTIC_PIN_HOME",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 429,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:196"
+   ],
+   "first_commit": "4d9a08470c",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "4d9a08470c",
+   "last_date": "2026-12-08",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic: 1 pins at load the host copy of every expert the KV may take from the card (the full --max-ctx KV), as before 4d9a08470. Default: that part is pinned as the KV takes chunks, so RAM grows with the context (#8347).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_FUSED",
    "backends": [
     "cuda-hip",
@@ -58912,6 +58947,41 @@
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: force the pairs-per-tile of the tensor-core grouped experts (16 / 32 / 64); default by pairs per expert of the batch (measurement switch).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TEST_KV_FROM_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_kv_elastic.cu",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:207"
+   ],
+   "first_commit": "4d9a08470c",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "4d9a08470c",
+   "last_date": "2026-12-08",
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic, tests: 1 makes the KV take every chunk from the expert prefix instead of free card memory, as on a full card (a unified-memory box never runs short of free memory).",
    "retire_after": "",
    "retired_in": ""
   },
