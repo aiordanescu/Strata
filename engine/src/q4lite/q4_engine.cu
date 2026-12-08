@@ -103,6 +103,7 @@ struct Q4Engine::Impl {
     int32_t ple_ctx_save[2] = {0, 0};
     int spec_pos0 = 0, spec_n = 0;
     bool spec_open = false;
+    bool row_exact = false;            // forward_spec under a loop adapter (the drafter's host cycle): the window's rows take the single-token paths where they differ (f_hc_read)
     std::vector<int> spec_ids;
     // graph-based speculative windows (spec_launch): one verify graph and one commit graph per window size n = 2..16
     int* d_keep = nullptr;             // device: the accepted count of the last window
@@ -543,9 +544,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
-            gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
-            gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
+        if (!no_fuse && (N == 1 || I.row_exact) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+            (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, 1)) {
+            // file-form S8_K, no packed copy (a pack that does not fit the card).  Its arithmetic is not the unfused path's, so a verify window of the drafter under a
+            // loop adapter (row_exact) runs it row by row: the drafted tokens stay the plain greedy ones
+            for (int r = 0; r < N; ++r)
+                gpu::hc_read_fused_f(I.h + static_cast<size_t>(r) * HD, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn + static_cast<size_t>(r) * HD,
+                                     I.rot + static_cast<size_t>(r) * HD, I.t + static_cast<size_t>(r) * c.hc_rank, I.raw + static_cast<size_t>(r) * c.hc, I.x + static_cast<size_t>(r) * D, st);
         } else if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
@@ -1195,7 +1200,10 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram : 0;
     if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
     I.mix->checkpoint();
-    if (!forward(ids, N, N, logits, err, argmax_out)) return false;
+    I.row_exact = I.loop != nullptr;   // the drafter's host cycle under a loop adapter (the stock windows run their graphs)
+    const bool ok = forward(ids, N, N, logits, err, argmax_out);
+    I.row_exact = false;
+    if (!ok) return false;
     I.spec_open = true;
     return true;
 }
