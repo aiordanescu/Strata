@@ -62177,6 +62177,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_L4_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_loop.cu",
+     "line": 407,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:278",
+    "docs/LOOP4HC.md:301",
+    "README.md:35"
+   ],
+   "first_commit": "d6cf83b29e",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "d6cf83b29e",
+   "last_date": "2026-12-08",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite with a Loop4-HC v3.0 adapter: =0 runs the bridges' old kernels (depth_attn_kernel at every row count, the low-rank B row-major), as before 3bb095118. Default: the 1..4-row path of loop4hc_bridge_fast.cuh and B transposed, the same output bits (tools/loop4hc/parity_test.cu compares them). docs/LOOP4HC.md (fork branch qwen4-titus-loop).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_LAZY_MODULES",
    "backends": [
     "cuda-hip"

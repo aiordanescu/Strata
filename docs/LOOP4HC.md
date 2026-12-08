@@ -226,6 +226,82 @@ read three times per token. That fits a looped run losing much more at 205K than
 the `usage tracking: ... % of the routed experts were on the card` line at exit, from both ports, and a run with
 `--kv int8` (half the KV).
 
+gmoroz's answer ruled residency out: this branch keeps more of the routed experts on the card than his port and still
+decodes slower. See the next section.
+
+### Decode gap vs gmoroz's port (2026-12-08)
+
+gmoroz's numbers ([comment](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7514704057)), RTX 5090 Laptop,
+Uniform T=3, plain decode (no drafter), 32 tokens, `--ple-io direct --max-ctx 220000`:
+
+| Run | Decode 3.9K | Decode 205K | Routed experts on the card (205K) |
+|---|---:|---:|---:|
+| this branch `178857506`, fp16 KV | 30.4 tok/s | 12.6 tok/s | 95.9 % |
+| this branch, `--kv int8` | | 18.3 tok/s | 98.4 % |
+| his port ([gmoroz/Strata `27f076970`](https://github.com/gmoroz/Strata/commit/27f0769707117a46f8d2d933d15cdf1e46039df2)), fp16 KV | 39.6 tok/s | 19.6 tok/s | 84.5 % |
+| his port, `--kv int8` | | 23.2 tok/s | 93.4 % |
+
+**The two decode paths.** Same skeleton: CUDA graphs off under a loop, the passes driven from the host, each extra
+pass's GDN and attention state in upstream's Loop slots (`il + pass * n_layers`), one device copy per kept layer and
+pass (9 per token here, 11 there), the bridges on every generated token. They differ in (1) the bridge kernels, (2) the
+expert placement (this branch ranks the core layers' experts T times hotter, `--loop-expert-weight`, default T; his
+port keeps the file's order), and (3) the elastic tier's pinned home (`4d9a08470` here, `27f076970` there; 12.6 tok/s
+was measured both before and after `4d9a08470`).
+
+**Both ports on this box (gfx1151).** His port builds for HIP with two local changes (its `STRATA_USE_HIP` guards off,
+a warp-shuffle block sum instead of cub's). 3.9K needle prompt, plain decode, 256 tokens, gmoroz's flags otherwise:
+
+| Build | stock | Titus T=3 | Loop4-HC Uniform T=3 |
+|---|---:|---:|---:|
+| his port `27f076970` | 44.3 | | 22.9 |
+| this branch `178857506` | 44.2 | 25.8 | 24.1 |
+| this branch `3bb095118` (below) | 44.2 | 25.7 | **25.6** |
+
+With the elastic tier forced on (`--elastic on --vram-budget 17`, then `12`: 17 or 12 GiB of the 18.2 GiB of experts on
+the card) Uniform T=3 is 24.4 / 24.3 here, 24.5 / 24.3 with `--loop-expert-weight 1`, and 23.3 / 23.2 for his port (at
+12 GiB: 86 % of the routed experts on the card here, 77 % with weight 1 and in his port). rocprofv3 over 64 decode tokens:
+the GPU is busy 38.8 ms per token here and 40.4 ms in his port; every kernel outside the bridges takes the same time
+in both, and both leave the same ~5.8 ms of launch gaps. The bridges: 3.70 ms per token here, 5.28 ms in his port.
+
+**Fixed: the bridges at 1..4 rows (`3bb095118`).** `depth_attn_kernel` (the shared `loop4hc_bridge.cuh`) runs one block
+per stream and 8-row tile, so a decode row is 4 workgroups, and each thread's query sum is a chain of 512 loads (2048 /
+4), then 512 more loads of `k_proj`: 285 us a call here, 2.85 ms of a token (10 calls: the entry on passes 1 and 2, four
+mixers on each). Decode and the drafter's verify windows (1..4 rows) now take `loop4hc_bridge_fast.cuh` (Strata only;
+the shared header is unchanged), four launches with the same sums: `stats_kernel` (phase 0 as is), `q_kernel` (a
+stream's 256 query chains over 4 blocks, the base row in LDS, the `q_proj` loads 16 ahead of the multiply-adds, which
+stay in order), `w_kernel` (`k_proj[c] q`, one `d` per thread, 64 loads in flight) and `mix_kernel` (logit sums,
+softmax, `s` and `norm(s)` as is). The low-rank B is stored transposed (`k_proj_bt_tile`: a warp's loads are one line;
+B `[hd, rank]` gave each thread its own 512-byte row), at every row count. Every value is summed in the old order with
+the same expressions, so the output bits are the same: `parity_test.cu` now loads the adapter twice
+(`prefer_l4_fast(false)` = the old kernels) and compares every case over all its rows and over its first 1, 2, 3 and 4
+rows. The layout follows our libosmos rewrite of the same bridges; gmoroz's port splits its bridge into several
+launches too. `STRATA_Q4_L4_FAST=0` runs the old kernels.
+
+| Per decode token (rocprofv3) | before | after |
+|---|---:|---:|
+| depth attention | 2.85 ms (1 launch) | 0.58 ms (4 launches) |
+| low-rank A / B | 0.40 / 0.34 ms | 0.40 / 0.20 ms |
+| combine, norm, copies | 0.11 ms | 0.11 ms |
+| all bridges | 3.70 ms | 1.29 ms |
+
+Checks (gfx1151): bits 120 of 120 runs identical to the old kernels; parity 33/33 against the reference (worst 4.8e-6,
+the broken build still caught); greedy ids old vs new build identical on 4 prompts each for stock, Titus T=3, Uniform
+and Prompt-Split (64 tokens), on the 3.9K needle (256 tokens) and on the 204.8K needle (32 tokens, found); MTP under
+the loop 12/12 for Titus T=3, Uniform and Prompt-Split (prompts12 x 128; drafted Uniform 39.2 tok/s, 37.1 before);
+the CLI Prompt-Split check passes. Plain decode at 204.8K, Uniform T=3: 22.0 -> 23.1 tok/s.
+
+On sm_120 (nvcc 12.9, compile only) `depth_attn_kernel` takes 126 registers and a 320-byte stack frame (its logit sums
+in local memory, no spills); the new kernels take 32 to 88 registers and no stack beyond the 64-byte argument copy that
+his `attend` has too. Nothing there accounts for a 7.6 ms gap at 3.9K, so on the RTX 5090 Laptop the old bridges likely
+cost on the order of 1 ms per token.
+
+**Still unexplained: the gap on CUDA.** On this box his port decodes slower than this branch did before the fix, and
+the only kernels that differ are the bridges. What differs on his card and not here: PCIe (here pinned RAM is the same
+memory as the card's), the placement weighting acting through it, and the CUDA kernels' own timing. Runs that would
+separate them, on his card, Uniform T=3 at 3.9K and 205K: this branch's head as is; with `STRATA_Q4_L4_FAST=0` (the
+old bridges, same build: what the bridges cost there); with `--loop-expert-weight 1` (his port's placement); and an
+`nsys profile --stats=true` of both ports over 64 decode tokens if possible.
+
 ## Credits
 
 0xBakeer (the adapter, `loop4hc/modules.py`, `vllm_loop4hc`), gmoroz (the request, the CUDA run and the Prompt-Split
