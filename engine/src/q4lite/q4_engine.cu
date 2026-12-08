@@ -260,6 +260,7 @@ struct Q4Engine::Impl {
     int32_t ple_ctx_save[2] = {0, 0};
     int spec_pos0 = 0, spec_n = 0;
     bool spec_open = false;
+    bool row_exact = false;            // forward_spec under a loop adapter (the drafter's host cycle): the window's rows take the single-token paths where they differ (f_hc_read)
     std::vector<int> spec_ids;
     // graph-based speculative windows (spec_launch): one verify graph and one commit graph per window size n = 2..64
     int* d_keep = nullptr;             // device: the accepted count of the last window
@@ -1064,9 +1065,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 gpu::hc_read_fused_fn_q8(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
             else
                 gpu::hc_read_fused_fn_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
-            gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
-            gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
+        } else if (!no_fuse && (N == 1 || I.row_exact) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+            (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, 1)) {
+            // file-form S8_K, no packed copy (a pack that does not fit the card).  Its arithmetic is not the unfused path's, so a verify window of the drafter under a
+            // loop adapter (row_exact) runs it row by row: the drafted tokens stay the plain greedy ones
+            for (int r = 0; r < N; ++r)
+                gpu::hc_read_fused_f(I.h + static_cast<size_t>(r) * HD, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn + static_cast<size_t>(r) * HD,
+                                     I.rot + static_cast<size_t>(r) * HD, I.t + static_cast<size_t>(r) * c.hc_rank, I.raw + static_cast<size_t>(r) * c.hc, I.x + static_cast<size_t>(r) * D, st);
         } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
@@ -2581,7 +2586,9 @@ bool Q4Engine::forward_spec_logits(const int* ids, int N, std::vector<float>* lo
         I.spec_verify = true;
         g_win_gemv = true;
     }
+    I.row_exact = I.loop != nullptr;   // the drafter's host cycle under a loop adapter (the stock windows run their graphs)
     const bool ok = forward(ids, N, N, logits, err, argmax_out);
+    I.row_exact = false;
     I.spec_verify = false;
     g_win_gemv = saved_win_gemv;
     if (!ok) return false;
