@@ -6,6 +6,7 @@
 #
 # Pins (what this branch was built and measured with on strix, 2026-12-07):
 #   base:  Niko1221/Strata main 209be8e612f987e3f1ccb76f74e2dd16368106eb (v0.2.28 + 65 commits) + this branch
+#          (the 2026-12-08 rebase onto 3c18849d16, v0.2.29, has been built for gfx1030 only so far)
 #          (2026-12-06: v0.2.27 117c554a8, tag qwen4-titus-loop-pre-rebase)
 #   ROCm:  TheRock 7.14.1 for gfx1151 (the SDK root holds include/, lib/, lib/llvm/bin/clang++; the same install the
 #          strata-looped / talus-strix images on strix use)

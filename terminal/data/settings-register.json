@@ -60110,7 +60110,7 @@
     "docs/RDNA2_GFX1030.md:40",
     "docs/RDNA2_GFX1030.md:54",
     "docs/RDNA2_GFX1030.md:56",
-    "README.md:40"
+    "README.md:44"
    ],
    "first_commit": "6f97ef1a2b",
    "first_date": "2026-12-08",
@@ -61942,13 +61942,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/LOOP4HC.md:196",
-    "README.md:36"
+    "docs/LOOP4HC.md:199",
+    "README.md:39"
    ],
-   "first_commit": "d597cbc264",
+   "first_commit": "968040ac1d",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "d597cbc264",
+   "last_commit": "968040ac1d",
    "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "q4lite",
@@ -62198,14 +62198,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/LOOP4HC.md:278",
-    "docs/LOOP4HC.md:301",
-    "README.md:35"
+    "docs/LOOP4HC.md:281",
+    "docs/LOOP4HC.md:304",
+    "README.md:38"
    ],
-   "first_commit": "d6cf83b29e",
+   "first_commit": "0406f82b35",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "d6cf83b29e",
+   "last_commit": "0406f82b35",
    "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "q4lite",
@@ -62254,13 +62254,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 681,
+     "line": 682,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 681,
+     "line": 682,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62274,7 +62274,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_TITUS_LOOP.md:188"
+    "docs/QWEN4_TITUS_LOOP.md:195"
    ],
    "first_commit": "e122817f16",
    "first_date": "2026-12-08",
@@ -62309,16 +62309,16 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/LOOP4HC.md:92",
-    "docs/QWEN4_TITUS_LOOP.md:115",
-    "docs/QWEN4_TITUS_LOOP.md:176",
-    "docs/QWEN4_TITUS_LOOP.md:186",
-    "docs/QWEN4_TITUS_LOOP.md:265"
+    "docs/LOOP4HC.md:110",
+    "docs/QWEN4_TITUS_LOOP.md:122",
+    "docs/QWEN4_TITUS_LOOP.md:183",
+    "docs/QWEN4_TITUS_LOOP.md:193",
+    "docs/QWEN4_TITUS_LOOP.md:273"
    ],
-   "first_commit": "869670109e",
+   "first_commit": "d7d4c47301",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "869670109e",
+   "last_commit": "d7d4c47301",
    "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "q4lite",
@@ -62348,15 +62348,16 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/LOOP4HC.md:35",
-    "docs/QWEN4_TITUS_LOOP.md:121",
-    "docs/QWEN4_TITUS_LOOP.md:173",
-    "docs/QWEN4_TITUS_LOOP.md:187"
+    "docs/LOOP4HC.md:44",
+    "docs/QWEN4_TITUS_LOOP.md:128",
+    "docs/QWEN4_TITUS_LOOP.md:180",
+    "docs/QWEN4_TITUS_LOOP.md:194",
+    "docs/QWEN4_TITUS_LOOP.md:339"
    ],
-   "first_commit": "869670109e",
+   "first_commit": "d7d4c47301",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "869670109e",
+   "last_commit": "d7d4c47301",
    "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "q4lite",
@@ -63445,12 +63446,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/LOOP4HC.md:207"
+    "docs/LOOP4HC.md:210"
    ],
-   "first_commit": "d597cbc264",
+   "first_commit": "968040ac1d",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "d597cbc264",
+   "last_commit": "968040ac1d",
    "last_date": "2026-12-08",
    "status": "research",
    "owner": "q4lite",

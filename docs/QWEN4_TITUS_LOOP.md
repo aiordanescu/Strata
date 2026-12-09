@@ -7,9 +7,10 @@ Jason Titus's looped adapter, [sliderforthewin/Looped-Qwen4-35B-A3B](https://hug
 (MIT, from [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)), in place of Strata's own Loop
 add-on. Stock behaviour without an adapter is unchanged, and Strata's own `strata_dual_coda_loop_v1` file still loads.
 
-Base: Niko1221/Strata `main` at `209be8e61` (v0.2.28 + 65 commits), rebased 2026-12-07; the branch on v0.2.27
-(`117c554a8`), where the checks and numbers below dated before 2026-12-07 were taken, is the tag
-`qwen4-titus-loop-pre-rebase`. The adapter math is ported from our Talus fork
+Base: Niko1221/Strata `main` at `3c18849d1` (v0.2.29 + the Control 0.1.78 Intel merge), rebased 2026-12-08
+([checks and numbers](#rebased-on-v0229-and-qwens-new-mtp-head-rx-6900-xt-2026-12-08)). Earlier bases are tags: `qwen4-titus-loop-pre-rebase-1208`
+(`abc6b5428`, on `209be8e61`, v0.2.28 + 65) and `qwen4-titus-loop-pre-rebase` (on v0.2.27 `117c554a8`, where the checks and
+numbers below dated before 2026-12-07 were taken). The adapter math is ported from our Talus fork
 ([aiordanescu/talus-public](https://github.com/aiordanescu/talus-public), branch `strix`, `src/kernels/cuda/loop_adapter.cu`,
 `docs/LOOPED.md`), where the same adapter was validated on Strix Halo.
 
@@ -63,20 +64,24 @@ hf download sliderforthewin/Looped-Qwen4-35B-A3B --revision 7b08957 --local-dir 
   --include "ckpt_best_alesha_v3.safetensors" "ckpt_best_alesha_v3.json"
 # loop adapter option B, Strata's own:
 hf download strata-engine/Qwen4-35B-A3B-Strata --local-dir . --include "Qwen4-35B-A3B-Loop.safetensors"
-# optional, the MTP drafter (speculative decoding, also under the loop):
-hf download strata-engine/Qwen4-35B-A3B-Strata --local-dir . --include "Qwen4-35B-A3B-MTP.strata"
+# optional, the MTP drafter (speculative decoding, also under the loop): Qwen's 2026-12-07 draft layer, pinned
+# (SHA-256 33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248; the older Qwen4-35B-A3B-MTP.strata works too)
+hf download strata-engine/Qwen4-35B-A3B-Strata --revision be0314cb8e869650794a139c336a62af475ec561 --local-dir . \
+  --include "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"
 ```
 
 The tokenizer has to sit next to the pack (`tokenizer/`), or the setup in step 4 fails.
 
 ### 4. Set up the server (Strata's control app)
 
-Get the control app from the upstream v0.2.28 release. It brings its own Python and the OpenAI-compatible server:
+Get the control app from the upstream v0.2.29 release (this branch's base). It brings its own Python and the
+OpenAI-compatible server (on the RX 6900 XT we run this branch's own `terminal/` with that Python: the same code plus
+Loop4-HC's request key):
 
 ```sh
 mkdir -p ~/strata-control && cd ~/strata-control
-curl -fsSLO https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-control-0.1.75.2-linux-x86_64.tar.gz
-tar xzf strata-control-0.1.75.2-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-control-0.1.78-linux-x86_64.tar.gz
+tar xzf strata-control-0.1.78-linux-x86_64.tar.gz
 ```
 
 Run the setup once. It checks the card, converts the tokenizer and writes a run config:
@@ -117,7 +122,7 @@ file goes into the config's `env` block (remove the block, or set
 `"STRATA_Q4_LOOP_MTP": "0"`, to go back to the loop without a drafter):
 
 ```sh
-python3 - "$CFG" ~/strata-models/qwen4/Qwen4-35B-A3B-MTP.strata <<'PY'
+python3 - "$CFG" ~/strata-models/qwen4/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 d.setdefault("env", {})["STRATA_Q4_LOOP_MTP_FILE"] = sys.argv[2]
@@ -160,7 +165,7 @@ together with a loop adapter:
 
 ```sh
 strata-q4-lite --serve ... --loop-adapter ckpt_best_alesha_v3.safetensors --loop-passes 3 \
-  --mtp Qwen4-35B-A3B-MTP.strata                    # add --loop-mtp off to drop the drafter while the loop runs
+  --mtp Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata   # add --loop-mtp off to drop the drafter while the loop runs
 ```
 
 The sidecar `ckpt_best_alesha_v3.json` (same stem) is read when it is next to the `.safetensors`; it carries the forms
@@ -172,7 +177,7 @@ The drafter through `strata serve`: the control server takes `--mtp` out of a lo
 know (`--loop-mtp`), so both go in the run config's `env` block, which it passes to the engine unchanged:
 
 ```json
-"env": { "STRATA_Q4_LOOP_MTP_FILE": "/path/to/Qwen4-35B-A3B-MTP.strata" }
+"env": { "STRATA_Q4_LOOP_MTP_FILE": "/path/to/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata" }
 ```
 
 `"env": { "STRATA_Q4_LOOP_MTP": "0" }` is the off switch there.
@@ -184,9 +189,9 @@ tensors, 104.6 MB).
 |---|---|
 | `--loop-adapter FILE` | The adapter. `format: alesha-v3` in the safetensors metadata (or `workspace_entry.*` tensors) picks this path; `strata_dual_coda_loop_v1` picks Strata's own. |
 | `--loop-passes T` | Core passes, 2..8 for a v3 adapter (Titus's is trained for 3). A request's `loop_passes: 1` runs the exact stock pass, which for this adapter is also the reference's T=1 control (all its LoRAs are zero). |
-| `--mtp FILE` with a loop adapter | The MTP drafter (`Qwen4-35B-A3B-MTP.strata`) runs under the loop, with either adapter format, for looped and `loop_passes: 1` requests. Greedy output is the same token sequence as without the drafter (see Checks). On a looped start the drafter is allocated before the experts are placed, so the default `--vram-reserve` is enough. It takes about 1.2 GB of VRAM at 128K context, which on a card that does not hold every expert means fewer experts on the card; see Speed and memory for when it pays. |
+| `--mtp FILE` with a loop adapter | The MTP drafter (`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`, Qwen's 2026-12-07 draft layer, or the older `Qwen4-35B-A3B-MTP.strata`) runs under the loop, with either adapter format, for looped and `loop_passes: 1` requests. Greedy output is the same token sequence as without the drafter (see Checks). On a looped start the drafter is allocated before the experts are placed, so the default `--vram-reserve` is enough. It takes about 1.2 GB of VRAM at 128K context, which on a card that does not hold every expert means fewer experts on the card; see Speed and memory for when it pays. |
 | `--loop-mtp off`, `STRATA_Q4_LOOP_MTP=0` | The off switch: the drafter is dropped while a loop adapter is loaded, as before this change (`the MTP drafter is off while the Loop runs`). `--loop-mtp on` is accepted and is the default. |
-| `STRATA_Q4_LOOP_MTP_FILE=FILE` | The drafter file for a looped start whose `--mtp` did not arrive. Strata's control server (0.1.74.4) removes `--mtp` from the engine's arguments when a loop is configured, so through `strata serve` the drafter is turned on with this variable in the run config's `"env"` (below). Read only when a loop adapter is given and there is no `--mtp`. |
+| `STRATA_Q4_LOOP_MTP_FILE=FILE` | The drafter file for a looped start whose `--mtp` did not arrive. Strata's control server (0.1.74.4 to 0.1.78) removes `--mtp` from the engine's arguments when a loop is configured, so through `strata serve` the drafter is turned on with this variable in the run config's `"env"` (below). Read only when a loop adapter is given and there is no `--mtp`. |
 | `--loop-expert-weight F`, `STRATA_Q4_LOOP_EXPERT_WEIGHT=F` | Expert placement: the core layers' (12..27) STRP scores are multiplied by F before the hottest experts are put on the card. Default: T while an adapter is loaded (those layers run T times per token). `1` keeps the file's order. |
 
 ## What runs
@@ -320,7 +325,66 @@ a greedy request with presence / frequency penalties return normal text; samplin
 so its text is not comparable token by token. The server's `timings.draft_n` / `draft_n_accepted` report the drafts
 of each request.
 
+## Rebased on v0.2.29 and Qwen's new MTP head (RX 6900 XT, 2026-12-08)
+
+**Base:** Niko1221/Strata `main` `3c18849d1` (v0.2.29 + the Control 0.1.78 Intel merge); the branch before is the tag
+`qwen4-titus-loop-pre-rebase-1208` (`abc6b5428`). Upstream's new code in the files this branch touches (DFlash2,
+`forward_spec_logits`, the drafter's reserve plan, the Strix Halo and RDNA2/3 switches, Blackwell's elastic segments)
+is kept; under a loop the drafter's plan still sets the prefill chunk, only its reserve is skipped, as before.
+
+**The new head.** Qwen replaced the MTP weights of Qwen/Qwen4-35B-A3B in place on 2026-12-07 (revision `e45bb9529f2e`;
+`c93e56b88723` on 12-08 changed only the README, the weight shards are byte-identical). strata-engine converted it:
+`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`, repo revision `be0314cb8e869650794a139c336a62af475ec561`, 375,226,368
+bytes, SHA-256 `33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248`. Same size and layout as the old
+`Qwen4-35B-A3B-MTP.strata` (`a88c15d2...`, still in the repo); either goes to `--mtp` or `STRATA_Q4_LOOP_MTP_FILE`.
+
+**Checks** (`build_q4lite_gfx1030.sh`, Balanced + PLE Q8_0, int8 KV, nothing else on the card):
+
+| Check | Result |
+|---|---|
+| Every engine commit builds (gfx1030) | 8 / 8 |
+| Stock greedy vs upstream `main` built the same way (4 prompts x 64 tokens) | 4 / 4 byte-identical |
+| Drafter under the loop, new head (`prompts12.ids` x 128, K=2) | 12 / 12 identical: Titus T=3, Loop4-HC Uniform T=3, Loop4-HC Prompt-Split T=3 |
+| Same, old head | 12 / 12 (Titus T=3); both heads give the plain greedy tokens, so they agree with each other |
+| Stock drafter, no adapter (upstream's verify windows) | 10 / 12 with either head: the same two prompts part at the same token (91 and 123 of 128); upstream `main`'s build gives the same per-prompt results |
+| Loop4-HC kernel parity; CLI Prompt-Split | 33 / 33 (worst 4.8e-6), broken build caught; PASS |
+| Upstream Python checks (`tools/check` py-tests, py-serve, py-tools) | the same failing tests as upstream `main` on the same machine, none new |
+
+**Draft acceptance** (the engine's own test, `--prompts prompts12.ids --gen 128`): per draft position, and tokens per
+verify window.
+
+| | Old head | New head |
+|---|---|---|
+| Stock, K=2 | 0.785 / 0.612, 2.24 | 0.760 / 0.754, 2.32 |
+| Titus T=3, K=2 | 0.804 / 0.588, 2.30 | 0.746 / 0.767, 2.34 |
+| Titus T=3, K=3 | 0.793 / 0.573 / 0.420, 2.47 | 0.754 / 0.758 / 0.713, 2.78 |
+
+The new head mostly helps the second and third drafts. K=3 with it drafts 2.78 tokens per window but runs slower here
+than K=2 (37.4 vs 41.1 tok/s): a 4-row verify window costs more while 45 % of the experts are in RAM. K=2 stays.
+
+**Speed** through the server (this branch's `terminal/serve/server.py`), one request at a time, MTP on, K=2, 128K
+context. Decode: 512-token greedy code and prose answers, thinking off, `loop_passes: 3` on looped rows; prompt: a
+fresh ~4.5K-token prompt with a needle (found in 17 of 18 runs). One warm-up, then 3 runs; medians in tok/s;
+accepted / drafted tokens of one answer.
+
+| Run | Code, old → new head | Accepted / drafted | Prose | Accepted / drafted | Prompt ~4.5K |
+|---|---:|---|---:|---|---:|
+| Stock | 62.2 → **65.5** | 308/379 → 317/358 | 55.6 → 54.7 | 200/401 → 196/393 | 462 → 463 |
+| Titus T=3 | 34.2 → **36.6** | 313/381 → 320/362 | 29.8 → 30.4 | 196/418 → 205/399 | 260 → 260 |
+| Loop4-HC Uniform T=3 | 33.2 → **34.6** | 317/375 → 325/357 | 28.0 → 29.0 | 166/359 → 170/349 | 262 → 262 |
+
+- **Code +4 to +7 %**, with fewer drafts for more accepted tokens; prose within 2 %, prompts unchanged.
+- **Code decode falls over the three runs in every row** (Titus, new head: 42.1, 36.6, 34.3): the engine's usage
+  tracking moves experts toward the ~4.5K prompt read between runs. Every server start began from the same copy of
+  the usage profile, so the rows compare with each other.
+- **The rebase alone** (old head, first run, the pre-rebase build `abc6b5428` vs this one, each with its own server):
+  stock code 64.5 → 69.1, prose 54.5 → 55.6, prompt 454 → 456; Titus T=3 40.3 → 40.4, 29.7 → 29.8, 256 → 257;
+  Loop4-HC Uniform 39.8 → 39.8, 28.2 → 28.1, 259 → 258.
+- Upstream's stock path now drafts on HIP in `--serve` (on v0.2.27 it did not; see the note under Speed and memory).
+
 ## Speed and memory
+
+(2026-12-05, the v0.2.27 branch with the old head; the current base and head are in the section above.)
 
 RX 6900 XT, 16 GB, **nothing else on the card** (no desktop session; 48 MiB in use before the engine starts), Ryzen 9
 5900X, 64 GB RAM. Balanced pack + PLE Q8_0, int8 KV, 128K context, default `--vram-reserve` unless noted. One request

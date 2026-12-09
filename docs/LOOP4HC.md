@@ -9,15 +9,17 @@ and Strata's own Loop file. The same port lives in our Talus fork
 share their bridge kernels file for file (`engine/src/q4lite/loop4hc_bridge.cuh` here,
 `src/kernels/cuda/loop4hc_bridge.cuh` there).
 
-Experimental. Built and run on AMD Strix Halo (gfx1151, 128 GB unified memory). gmoroz built it for CUDA and ran it
+Experimental. Built and run on AMD Strix Halo (gfx1151, 128 GB unified memory) and, since 2026-12-08, on an RX 6900 XT
+(gfx1030, 16 GB; [section](#rebased-on-v0229-rx-6900-xt-qwens-new-mtp-head-2026-12-08)). gmoroz built it for CUDA and ran it
 on an RTX 5090 Laptop (sm_120, CUDA 13.4): kernel parity 33 of 33, Uniform and Prompt-Split T=3 up to 205K tokens
 ([report](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7482968331), at `50b4006c2`), then again on the
 rebased branch ([report](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7510042321), at `322098453`;
 see [CUDA rerun follow-up](#cuda-rerun-follow-up-2026-12-08)).
 
-Base: Niko1221/Strata `main` at `209be8e61` (v0.2.28 + 65 commits, 2026-12-05), rebased 2026-12-07. The branch as it
-was on v0.2.27 is the tag `qwen4-titus-loop-pre-rebase` (`50b4006c2`); gmoroz's CUDA numbers and the checks dated
-2026-12-06 below were taken there. [After the rebase](#after-the-rebase-2026-12-07) has the re-run.
+Base: Niko1221/Strata `main` at `3c18849d1` (v0.2.29 + the Control 0.1.78 Intel merge), rebased 2026-12-08; the branch
+on `209be8e61` (v0.2.28 + 65, rebased 2026-12-07) is the tag `qwen4-titus-loop-pre-rebase-1208` (`abc6b5428`), the one on
+v0.2.27 the tag `qwen4-titus-loop-pre-rebase` (`50b4006c2`). gmoroz's first CUDA numbers and the checks dated 2026-12-06
+below were taken on v0.2.27; [After the rebase](#after-the-rebase-2026-12-07) has the re-run on v0.2.28.
 
 ## Use it
 
@@ -85,7 +87,8 @@ reused by another. Within one mode a later turn reuses the earlier turns' state,
 ## Build (gfx1151)
 
 `tools/qwen4-titus/build_q4lite_gfx1151.sh` (TheRock ROCm 7.14.1 for gfx1151, `ROCM_SDK` = its root; pins in the
-script). On strix it ran in `ubuntu:24.04` with build-essential, cmake and ninja, 24 GiB memory cap.
+script). On strix it ran in `ubuntu:24.04` with build-essential, cmake and ninja, 24 GiB memory cap. For RX 6000
+(gfx1030): `tools/qwen4-titus/build_q4lite_gfx1030.sh` ([QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md#build)).
 
 ## Checks
 
@@ -301,6 +304,33 @@ memory as the card's), the placement weighting acting through it, and the CUDA k
 separate them, on his card, Uniform T=3 at 3.9K and 205K: this branch's head as is; with `STRATA_Q4_L4_FAST=0` (the
 old bridges, same build: what the bridges cost there); with `--loop-expert-weight 1` (his port's placement); and an
 `nsys profile --stats=true` of both ports over 64 decode tokens if possible.
+
+### Rebased on v0.2.29, RX 6900 XT, Qwen's new MTP head (2026-12-08)
+
+Rebased on `3c18849d1` (v0.2.29 + Control 0.1.78), built with `build_q4lite_gfx1030.sh` and run on one RX 6900 XT
+(16 GB; Ryzen 9 5900X, 64 GB RAM): the first Loop4-HC run on a discrete AMD card. Balanced + PLE Q8_0, int8 KV, about
+half of the experts in pinned RAM at T=3 (`--loop-expert-weight` default). The drafter file is Qwen's 2026-12-07 MTP
+head as strata-engine converted it (`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`, pins in
+[QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md#rebased-on-v0229-and-qwens-new-mtp-head-rx-6900-xt-2026-12-08)).
+
+| Check | Result |
+|---|---|
+| Kernel parity (`run_parity.sh`, gfx1030) | 33 / 33, worst 4.8e-6; the fast bridges' bits = the old kernels'; broken build caught |
+| CLI Prompt-Split (`check_prompt_split_cli.sh`) | PASS |
+| Drafter under the loop, new head (`prompts12.ids` x 128) | 12 / 12 identical, Uniform T=3 and Prompt-Split T=3 |
+| Stock greedy vs upstream `main` | 4 / 4 byte-identical |
+
+Speed, Uniform T=3, MTP on (K=2), through the server, medians of 3 (method and the stock and Titus rows in
+[QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md#rebased-on-v0229-and-qwens-new-mtp-head-rx-6900-xt-2026-12-08)):
+
+| Head | Decode code | Accepted / drafted | Decode prose | Accepted / drafted | Prompt ~4.5K |
+|---|---:|---|---:|---|---:|
+| old (`Qwen4-35B-A3B-MTP.strata`) | 33.2 | 317/375 | 28.0 | 166/359 | 262 |
+| new (`...-MTP-ptq-e45bb9529f2e.strata`) | **34.6** | 325/357 | **29.0** | 170/349 | 262 |
+
+At the engine (`prompts12.ids`, 128 tokens) the new head's drafts are accepted 0.757 / 0.803 (first / second), 2.39
+tokens per verify window. The pre-rebase build decodes the same (old head, first run: 39.8 code, 28.2 prose; this one
+39.8, 28.1).
 
 ## Credits
 
