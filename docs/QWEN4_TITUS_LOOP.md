@@ -360,7 +360,8 @@ verify window.
 | Titus T=3, K=3 | 0.793 / 0.573 / 0.420, 2.47 | 0.754 / 0.758 / 0.713, 2.78 |
 
 The new head mostly helps the second and third drafts. K=3 with it drafts 2.78 tokens per window but runs slower here
-than K=2 (37.4 vs 41.1 tok/s): a 4-row verify window costs more while 45 % of the experts are in RAM. K=2 stays.
+than K=2 (37.4 vs 40.2 tok/s, same build): a 4-row verify window costs more while 45 % of the experts are in RAM.
+K=2 stays.
 
 **Speed** through the server (this branch's `terminal/serve/server.py`), one request at a time, MTP on, K=2, 128K
 context. Decode: 512-token greedy code and prose answers, thinking off, `loop_passes: 3` on looped rows; prompt: a
