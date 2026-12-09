@@ -63460,6 +63460,44 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_TIER_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 799,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:323",
+    "docs/LOOP4HC.md:405",
+    "docs/QWEN4_TITUS_LOOP.md:196",
+    "README.md:42"
+   ],
+   "first_commit": "31094bc4cf",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "31094bc4cf",
+   "last_date": "2026-12-09",
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic usage tracking: 1 prints one line per round to stderr (the tokens it covers, the share of the routed experts on the card, the same for the decode steps apart with the MiB of experts read from RAM per token, the swaps done / wanted and their time). docs/LOOP4HC.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_TIMING",
    "backends": [
     "cuda-hip"
@@ -63528,6 +63566,81 @@
    "status": "rollback",
    "owner": "L32-SYCL",
    "note": "Intel Arc (SYCL), Battlemage only: a 1-pass block-FP16 Xe2 XMX GEMM for the packed trunk matrices when a batch has N >= 16 rows (prompt reading). STRATA_Q4_TRUNK_1PASS=0 goes back to the per-token dp4a GEMV path (slower prefill, same results within the band).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_USAGE_BLEND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 833,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:365",
+    "docs/QWEN4_TITUS_LOOP.md:196"
+   ],
+   "first_commit": "31094bc4cf",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "31094bc4cf",
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic usage tracking: the horizon H in tokens of the long-term profile in an expert's value for the card (recent reads + the reads the profile expects over H tokens). Default 128; 0 = recent reads only. RX 6900 XT, Loop4-HC T=3, second run: 36.5 tok/s at 0, 37.3 at 32, 37.6 at 128, 37.9 at 512; after a profile from another workload 128 was the best. docs/LOOP4HC.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_USAGE_READS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 35,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:370",
+    "docs/LOOP4HC.md:378",
+    "docs/QWEN4_TITUS_LOOP.md:196",
+    "docs/QWEN4_TITUS_LOOP.md:439",
+    "README.md:42"
+   ],
+   "first_commit": "31094bc4cf",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "31094bc4cf",
+   "last_date": "2026-12-09",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic on a card that does not hold every expert: =0 makes the usage tracking count picks (one per row and routed expert), swap size class by size class without the tail of the card prefix the KV may take, and use the profile <pack>.bin, as before 31094bc4c. Default: the counts are slab reads (a pick of a batched call counts n_exp / n_pairs), the scores and the profile age by the same measure, a round's swaps are the best of all slab sizes, the profile is <pack>.reads.bin. Placement only, the same output. docs/LOOP4HC.md (fork branch qwen4-titus-loop, #8347).",
    "retire_after": "",
    "retired_in": ""
   },

@@ -298,12 +298,125 @@ in local memory, no spills); the new kernels take 32 to 88 registers and no stac
 his `attend` has too. Nothing there accounts for a 7.6 ms gap at 3.9K, so on the RTX 5090 Laptop the old bridges likely
 cost on the order of 1 ms per token.
 
-**Still unexplained: the gap on CUDA.** On this box his port decodes slower than this branch did before the fix, and
+**Still unexplained here: the gap on CUDA** (followed up in
+[the next section](#experts-off-the-card-what-they-cost-and-which-ones-the-card-keeps-2026-12-09)). On this box his port decodes slower than this branch did before the fix, and
 the only kernels that differ are the bridges. What differs on his card and not here: PCIe (here pinned RAM is the same
 memory as the card's), the placement weighting acting through it, and the CUDA kernels' own timing. Runs that would
 separate them, on his card, Uniform T=3 at 3.9K and 205K: this branch's head as is; with `STRATA_Q4_L4_FAST=0` (the
 old bridges, same build: what the bridges cost there); with `--loop-expert-weight 1` (his port's placement); and an
 `nsys profile --stats=true` of both ports over 64 decode tokens if possible.
+
+### Experts off the card: what they cost, and which ones the card keeps (2026-12-09)
+
+gmoroz measured both ports again on the RTX 5090 Laptop
+([comment](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7542838933); Uniform T=3, plain decode, 256
+tokens, this branch `abc6b5428`, his port `27f076970`). His nsys tables put the remaining gap in the expert kernels:
+at 205K this branch spent 48.0 ms of a 61.7 ms token in `k_gemv` with 95.7 % of the routed experts on the card, his
+port 36.5 of 54.5 ms with 84.5 %; at 3.9K this branch ran 47.2 / 57.5 / 62.9 tok/s over three runs as the share on
+the card went 99.0 / 99.6 / 99.7 %, with 8777 to 8798 experts placed on the card depending on the run. His reading:
+an expert off the card costs this branch more than his port.
+
+Checked on an RX 6900 XT (16 GB, PCIe 4.0 x16; the Balanced pack leaves 43 % of the experts in pinned RAM, so every
+run reads experts across the bus), his port built with the same two-line HIP patch as before. Balanced + PLE Q8_0,
+int8 KV, `--max-ctx 131072`, the 3.9K needle prompt, plain decode, 256 tokens, each row a fresh process; "second
+run" starts from the usage profile the first one saved. The shares come from a per-round trace added for this
+(`STRATA_Q4_TIER_TRACE=1`), which also runs in his tree (the tier code is upstream's in both).
+
+| Loop4-HC Uniform T=3, before the change below | Experts on the card | Prompt rows: routed experts on the card | Generated tokens: on the card | Experts read from RAM per generated token | Decode |
+|---|---:|---:|---:|---:|---:|
+| this branch, first run | 5,780 | 82.9 % | 90.1 % | 101 MiB | 33.8 tok/s |
+| this branch, second run | 5,965 | 99.2 % | 90.9 % | 102 MiB | 34.1 |
+| this branch, `--loop-expert-weight 1`, first run | 5,523 | 73.0 % | 86.1 % | 124 MiB | 32.8 |
+| this branch, `--loop-expert-weight 1`, second run | 5,965 | 99.2 % | 90.9 % | 102 MiB | 34.0 |
+| this branch, `STRATA_Q4_ELASTIC_PIN_HOME=1`, first run | 5,780 | 82.9 % | 90.1 % | 101 MiB | 33.9 |
+| gmoroz `27f076970`, first run | 5,504 | 72.9 % | 86.0 % | 125 MiB | 30.1 |
+| gmoroz `27f076970`, second run | 5,947 | 99.1 % | 90.8 % | 103 MiB | 31.1 |
+
+What that shows:
+
+- **Both ports read an expert in RAM the same way.** The same kernels read the slab in place from pinned host
+  memory, there is no staging copy and no sync per expert in either tree, and the tier code that decides placement is
+  upstream's in both. At the same share on the card the two read the same bytes per token; the 3 tok/s between them on
+  this card is his old bridge (fixed since in his `4d04ccc45`). Greedy ids are identical between the ports.
+- **Pinning the KV's home late (`4d9a08470`) costs decode nothing.** `STRATA_Q4_ELASTIC_PIN_HOME=1` gives the same
+  placement and speed at 3.9K (33.9 vs 33.8 tok/s) and on a 59.8K prompt with fp16 KV, where the KV takes 2 GiB of the
+  card from the experts and their host copies are pinned on the way (31.7 vs 31.7; his port 28.7 there).
+- **The number of experts on the card moves with the usage profile, not with the loop.** The engine saves the
+  experts a run used (`~/.strata/q4lite-usage/<pack>.bin`, upstream's) and the next start places by it; slab sizes
+  differ, so the count differs (5,780 without a profile, 5,965 with one). `--loop-expert-weight` only orders the
+  first run: with a profile the weighted and unweighted starts are the same placement. On the first run the default
+  (T) is the faster one (33.8 vs 32.8), so it stays.
+- **The exit line's share is the prompt's.** `usage tracking: ... % of the routed experts were on the card` counts
+  every row, and a 3.9K prompt has 15 times the rows of 256 generated tokens. With a warm profile the prompt found
+  99.2 % of its experts on the card and the generated tokens 90.9 %: the profile and the swaps had fitted the card to
+  the prompt. That is the run-to-run spread in gmoroz's 3.9K numbers (the profile drifting back toward the short
+  prompt after a 205K run), and why a run reporting 99.2 % can spend more time in `k_gemv` than one reporting 96.3 %.
+
+**The cause, and the fix (`31094bc4c`).** The tier counted picks, one per row and routed expert. A prompt chunk's
+rows share their experts (1024 rows x 8 picks over 256 experts) and the grouped kernels read a slab once per group of
+rows; a generated token reads a whole slab for every pick. Measured here, an off-card pick of a generated token costs
+roughly ten times what one of a prompt row costs (40 to 80 us against 6 us). So prompt rows outvoted generated tokens in the swaps and in the saved
+profile, and a chunk aged the scores by 1024 tokens, wiping what generation had used. A profile left by the 3.9K
+prompt made a later run of 12 short chat prompts slower than no profile at all (27.3 vs 32.0 tok/s). The loop makes
+this worse than stock only in proportion: 576 picks per generated token at T=3 against 320.
+
+The tier now counts slab reads: a pick of a batched call counts `n_exp / (rows x top_k)`, and the scores and the
+profile age by the same measure. An expert's value for the card is its recent reads plus the reads its long-term
+profile expects over the next 128 tokens (`STRATA_Q4_USAGE_BLEND`), so a round no longer throws out experts the same
+text comes back to. A round's 64 swaps are the best of all slab sizes by the bytes they keep off the bus (before:
+size class by size class from the smallest, so a full round never reached the large slabs), and the tail of the
+card prefix that the KV may still take can be swapped too (at `--max-ctx 220000` under the loop that tail is 7.3
+GiB of a 24 GB card). The new profile is `<pack>.reads.bin`; the old `<pack>.bin` is left alone.
+`STRATA_Q4_USAGE_READS=0` restores the counts, swaps and profile file as before. The exit report gains the generated
+tokens' own line:
+
+```
+usage tracking: 11 rounds, 639 swaps, 96.9 % of the routed experts were on the card (first round 96.4 %, now 97.6 %)
+usage tracking, decode steps: 224 tokens, 97.2 % of their routed experts were on the card, 29.4 MiB of experts read from RAM per token
+```
+
+Before and after in the same build (`STRATA_Q4_USAGE_READS=0` vs default), same card and flags, plain decode,
+tok/s, first run (no profile) / second run:
+
+| 3.9K prompt + 256 tokens | Before | After | Generated tokens' experts on the card, second run | Read from RAM per token, second run |
+|---|---:|---:|---:|---:|
+| Loop4-HC Uniform T=3 | 33.8 / 33.9 | 34.5 / **37.6** | 90.9 -> 97.2 % | 102 -> 29 MiB |
+| Titus T=3 | 34.8 / 38.4 | 35.9 / **39.8** | 96.9 -> 99.3 % | 34 -> 8 MiB |
+| stock | 59.5 / 64.8 | 60.4 / **69.3** | 95.1 -> 98.8 % | 30 -> 6 MiB |
+
+| Loop4-HC Uniform T=3 | Before | After |
+|---|---:|---:|
+| 12 chat prompts x 128 tokens, first / second run | 32.0 / 34.9 | 33.6 / 36.0 |
+| the 3.9K prompt after a profile from the chat prompts | 31.3 | 32.5 |
+| the chat prompts after a profile from the 3.9K prompt | 27.3 | 32.4 |
+| 59.8K prompt, fp16 KV, `--max-ctx 65536`: prefill, decode | 212 s, 31.7 | 203 s, 32.7 |
+
+The prompt of a second run is about 3 % slower than before (12.3 -> 12.7 s at 3.9K), because the card is no longer
+fitted to the prompt alone; a first run's prompt is 1 to 4 % faster. Greedy ids are identical before and after in
+every run (stock, Titus, Loop4-HC; placement never changes the arithmetic). What did not help: more swaps per round
+(256 and 1024 per decode round were 5 % and 7 % slower: a swap costs about 0.2 ms here and they chase experts a few
+tokens too late), a longer score half-life (128 and 512 tokens: no change).
+
+Re-checked on `31094bc4c`, gfx1030 (Balanced + PLE Q8_0, int8 KV), and compiled for CUDA 12.9 (sm_86, sm_89,
+sm_120; no NVIDIA card here to run it):
+
+| Check | Result |
+|---|---|
+| Loop4-HC kernel parity (`run_parity.sh`, 33 cases) | 33 / 33, worst 4.8e-6; broken build caught |
+| CLI Prompt-Split (`check_prompt_split_cli.sh`) | PASS |
+| Stock greedy vs upstream `main` built the same way (prompts 1/3/5/8, 64 tokens) | 4 / 4 byte-identical |
+| Drafter under the loop, `prompts12.ids` x 128, plain greedy = drafted | 12 / 12: Titus T=3, Loop4-HC Uniform T=3, Prompt-Split T=3 |
+| Stock drafter (upstream's verify windows) | 10 / 12, the same two prompts and tokens as upstream `main` |
+| Greedy ids old counts vs new, first and second run, 3.9K + 256 tokens | identical: stock, Titus T=3, Loop4-HC Uniform T=3 (also at 59.8K) |
+
+The drafted runs of that check gain too, since a verify window reads a slab per pick like a decode step: Titus T=3
+41.1 -> 46.3 tok/s, Loop4-HC Uniform 41.7 -> 46.6 (12 prompts x 128 tokens, K=2, one process; the "before" is the
+2026-12-08 build's run of the same check).
+
+Not measured: an NVIDIA card. Reading host memory from a kernel is several times slower there than on this card
+(gmoroz's `k_gemv` at 205K is about 0.3 ms per off-card pick; here a pick costs 0.04 to 0.08 ms), so the share of the generated
+tokens' experts on the card should matter more on his card than on this one. The decode line above says directly how
+many bytes each port reads from RAM per token; with `STRATA_Q4_TIER_TRACE=1` per round.
 
 ### Rebased on v0.2.29, RX 6900 XT, Qwen's new MTP head (2026-12-08)
 

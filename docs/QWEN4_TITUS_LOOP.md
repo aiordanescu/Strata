@@ -192,7 +192,8 @@ tensors, 104.6 MB).
 | `--mtp FILE` with a loop adapter | The MTP drafter (`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`, Qwen's 2026-12-07 draft layer, or the older `Qwen4-35B-A3B-MTP.strata`) runs under the loop, with either adapter format, for looped and `loop_passes: 1` requests. Greedy output is the same token sequence as without the drafter (see Checks). On a looped start the drafter is allocated before the experts are placed, so the default `--vram-reserve` is enough. It takes about 1.2 GB of VRAM at 128K context, which on a card that does not hold every expert means fewer experts on the card; see Speed and memory for when it pays. |
 | `--loop-mtp off`, `STRATA_Q4_LOOP_MTP=0` | The off switch: the drafter is dropped while a loop adapter is loaded, as before this change (`the MTP drafter is off while the Loop runs`). `--loop-mtp on` is accepted and is the default. |
 | `STRATA_Q4_LOOP_MTP_FILE=FILE` | The drafter file for a looped start whose `--mtp` did not arrive. Strata's control server (0.1.74.4 to 0.1.78) removes `--mtp` from the engine's arguments when a loop is configured, so through `strata serve` the drafter is turned on with this variable in the run config's `"env"` (below). Read only when a loop adapter is given and there is no `--mtp`. |
-| `--loop-expert-weight F`, `STRATA_Q4_LOOP_EXPERT_WEIGHT=F` | Expert placement: the core layers' (12..27) STRP scores are multiplied by F before the hottest experts are put on the card. Default: T while an adapter is loaded (those layers run T times per token). `1` keeps the file's order. |
+| `--loop-expert-weight F`, `STRATA_Q4_LOOP_EXPERT_WEIGHT=F` | Expert placement: the core layers' (12..27) STRP scores are multiplied by F before the hottest experts are put on the card. Default: T while an adapter is loaded (those layers run T times per token). `1` keeps the file's order. It orders the first start only: once a run has saved its usage profile the next start places by that (same placement with F = 1 and F = T). |
+| `STRATA_Q4_USAGE_READS=0` | On a card that does not hold every expert the usage tracking (upstream's: which experts are swapped onto the card while it runs, and the profile `~/.strata/q4lite-usage/<pack>` the next start places by) counts slab reads, not picks, since 2026-12-09: a prompt chunk's rows share their experts, a generated token reads a slab per pick. `0` restores the pick counts, the old swap order and the old profile file. With or without a loop; see [what it changes](LOOP4HC.md#experts-off-the-card-what-they-cost-and-which-ones-the-card-keeps-2026-12-09). `STRATA_Q4_USAGE_BLEND=H` (default 128, 0 = off): the horizon in tokens of the long-term profile in an expert's value. `STRATA_Q4_TIER_TRACE=1`: one line per round of the tracking (the share of the routed experts on the card, for the generated tokens apart, the MiB read from RAM per token, the swaps). |
 
 ## What runs
 
@@ -427,6 +428,16 @@ What the numbers say:
   `STRATA_Q4_GRAPH=1` the stock path does draft on this card (code 52.3 tok/s, prose 52.2, prompts as in that
   column); that is upstream's graph path, and its output was not checked for exactness here. The drafter under a loop
   needs no graphs.
+
+**Experts off the card (2026-12-09, `31094bc4c`).** This card holds 57 % of the Balanced pack's experts; the rest is
+read from pinned RAM over PCIe, and the usage tracking decides which ones the card holds. It now counts slab reads
+(a generated token's pick weighs what it costs, not 1/32 of a prompt row's share) and values an expert by its recent
+reads plus its long-term profile. Plain decode, the 3.9K needle prompt + 256 tokens, int8 KV, 128K context, first run
+(no profile) / second run: Titus T=3 34.8 / 38.4 -> 35.9 / 39.8 tok/s, Loop4-HC Uniform T=3 33.8 / 33.9 -> 34.5 / 37.6,
+stock 59.5 / 64.8 -> 60.4 / 69.3; in the second run the generated tokens find 99.3 % (Titus), 97.2 % (Loop4-HC) and
+98.8 % (stock) of their experts on the card, up from 96.9 / 90.9 / 95.1 %. Greedy ids unchanged.
+`STRATA_Q4_USAGE_READS=0` is the old behavior. Tables and what else was tried:
+[LOOP4HC.md](LOOP4HC.md#experts-off-the-card-what-they-cost-and-which-ones-the-card-keeps-2026-12-09).
 
 Earlier comparisons on the same card (2026-12-04, with a desktop session on it, not re-measured): weighting the
 core layers' experts for the card (`--loop-expert-weight`, default T) was worth about 2% decode and 9% prompt at T=3,
