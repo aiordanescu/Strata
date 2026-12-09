@@ -1271,7 +1271,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
-        if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
+        if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, c.n_layers * c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
         if (gpu::rdna23_check_device(opt.device).active) {

@@ -697,7 +697,8 @@ int main(int argc, char** argv) {
             std::string base = o.model;
             const size_t sl = base.find_last_of("/\\");
             if (sl != std::string::npos) base = base.substr(sl + 1);
-            if (!dir.empty()) eopt.usage_path = dir + "/q4lite-usage/" + base + ".bin";
+            // (.reads.bin: the usage counted by slab reads, q4_elastic.hpp elastic_count_route; a .bin next to it is the earlier profile, counted by picks, which STRATA_Q4_USAGE_READS=0 still uses)
+            if (!dir.empty()) eopt.usage_path = dir + "/q4lite-usage/" + base + (elastic_usage_by_reads() ? ".reads.bin" : ".bin");
         } else if (o.usage_profile != "off") {
             eopt.usage_path = o.usage_profile;
         }

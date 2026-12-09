@@ -52,8 +52,10 @@ struct ElasticOptions {
     bool quiet = false;
 };
 
-// counts the routed experts of one MoE layer: one atomic add per (token, pick) into cnt[il * n_exp + expert]
-void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t s);
+// counts the routed experts of one MoE layer into d_cnt (3 x n_total floats, n_total = n_layers * n_exp): [il * n_exp + expert] the usage the swaps and the profile go by (a pick of a
+// few-row call counts 1, a pick of a batched call n_exp / n_pairs: the slab reads it stands for), then the plain picks of the few-row calls and of the batched calls
+void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, int n_total, float* d_cnt, cudaStream_t s);
+bool elastic_usage_by_reads();   // STRATA_Q4_USAGE_READS (default on; 0: every pick counts 1 and the swaps go as before)
 
 class ElasticExperts : public ChunkPool, public ExpertStager, public ExpertTracker {
 public:
