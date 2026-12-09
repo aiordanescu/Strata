@@ -5,7 +5,7 @@
 #
 #   tools/qwen4-titus/build_q4lite_gfx1030.sh [OUT_DIR]          (default OUT_DIR: build-q4lite-gfx1030)
 #
-# Pins (what this fork's qwen4-titus-loop branch was built and measured with; first 2026-12-04, last 2026-12-08):
+# Pins (what this fork's qwen4-titus-loop branch was built and measured with; first 2026-12-04, last 2026-12-09):
 #   base:  Niko1221/Strata main 3c18849d16 (v0.2.29 + the Control 0.1.78 Intel merge) + this branch, every engine commit built
 #          (2026-12-04: v0.2.27 117c554a849ee34b46be7055de552d32fb1aa2b1)
 #   ROCm:  rocm[libraries,devel]==7.13.0a20260515 from https://rocm.nightlies.amd.com/v2/gfx103X-all/
