@@ -22,6 +22,10 @@ def image(color):
 
 
 def run(port, key, case, temp=0, limit=40):
+    label = case
+    if case.endswith('_long'):
+        case = case[:-5]
+        limit = 160
     common = [dict(role='system', content='You are a coding assistant. ' +
                    'Review the changed files and keep the public API stable. ' * 16),
               dict(role='user', content='Which Python type is immutable, tuple or list?'),
@@ -96,7 +100,7 @@ def run(port, key, case, temp=0, limit=40):
     if case == 'tool':
         ok = name == 'get_weather' and json.loads(args)['city'] == 'Seattle'
     digest = hashlib.sha256(json.dumps([reasoning, answer, name, args]).encode()).hexdigest()
-    return dict(case=case, temp=temp, first_kind=kind,
+    return dict(case=label, temp=temp, first_kind=kind,
                 answer_hash=hashlib.sha256(answer.encode()).hexdigest(),
                 reason_hash=hashlib.sha256(reasoning.encode()).hexdigest(),
                 answer_chars=len(answer), reason_chars=len(reasoning), wall=round(time.monotonic()-start, 4),

@@ -176,6 +176,22 @@ The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
 * `MUSE_CPU_FFN=1` runs cold Q4_K FFNs on the CPU during ordinary single-token
   decode. Set `OMP_NUM_THREADS` to tune it. Batched prompt and speculative
   verification still stream the cold weights to the GPU.
+* `MUSE_INTERLEAVE=1` spreads the cold layers across the model. The copy
+  stream can move each FFN while resident layers run. Both prompt and
+  decode use the same order. The number of hot layers stays unchanged.
+* `MUSE_CPU_FFN_Q8=1` with CPU FFNs quantizes temporary activations once
+  per projection group for an AVX2 integer dot product. This can change
+  outputs. Leave it unset for the original floating-point CPU path.
+* `MUSE_PREFIX_CACHE=1` reports reuse and compares projected image bytes
+  before sharing a prefix. Resend images each turn. With Q8 and no draft,
+  the server can keep two host snapshots of the sliding layers for long
+  prompts, before wrap and at prompt end. It skips snapshots above 128
+  MiB each. A miss beyond safe rewind falls back to a fresh prefill.
+* `MUSE_HIP_GRAPH=1` captures the six kernels of each resident HIP Q4
+  FFN after one ordinary token. Copies, position-dependent attention,
+  CPU work and batched prefill stay outside capture. Unsupported weights,
+  debug timing and failed capture use ordinary launches. A replay error
+  stops the engine to avoid repeating partially executed work.
 * `--dflash FILE --draft-tokens 4` loads the official Meta assistant on HIP.
   Use 1 to 15 proposals and a chunk of at least 16. Reserve space for the
   assistant by reducing `--tier-hot`. Keep the same flags for a paired plain run.
@@ -190,7 +206,7 @@ The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
   same logits, though batched arithmetic can change logits. Prefix reuse
   requires valid target and assistant windows. Evicted history forces a
   fresh prefill. Host checkpoints are disabled with the assistant.
-  Serve mode logs proposed, accepted and reused counts to stderr with this
+  Serve mode reports proposal, acceptance and reuse counts in timings with this
   flag. Compare IDs and wall time at matched settings. Low acceptance can
   make speculation slower. The CLI remains greedy.
 
@@ -281,7 +297,7 @@ It writes mtmd projection rows in SVE1 format. The server expands each
 template patch to image start, one patch per row, then image end. Each
 position counts toward context. GENI validates the Muse 1.5 marker IDs and
 row counts, then copies projected rows before the same input RMS as text.
-Image requests bypass KV prefix reuse and clear the prefix on exit. The
+By default, image requests bypass KV prefix reuse and clear the prefix on exit. The
 reader can still reuse an image's projection by its pixel hash.
 
 Tested on RX 6900 XT with Q8 KV, 32768 positions, 128-row chunks, 47 hot
