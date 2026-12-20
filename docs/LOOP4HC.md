@@ -16,7 +16,8 @@ on an RTX 5090 Laptop (sm_120, CUDA 13.4): kernel parity 33 of 33, Uniform and P
 rebased branch ([report](https://github.com/Niko1221/Strata/issues/8347#issuecomment-7510042321), at `322098453`;
 see [CUDA rerun follow-up](#cuda-rerun-follow-up-2026-12-08)).
 
-Base: Niko1221/Strata `main` at `3c18849d1` (v0.2.29 + the Control 0.1.78 Intel merge), rebased 2026-12-08; the branch
+This branch includes Niko1221/Strata v0.2.35 (`1503ce9f3`). The GPU checks and measurements below predate that merge.
+The previous base was `3c18849d1` (v0.2.29 with Control 0.1.78), rebased 2026-12-08; the branch
 on `209be8e61` (v0.2.28 + 65, rebased 2026-12-07) is the tag `qwen4-titus-loop-pre-rebase-1208` (`abc6b5428`), the one on
 v0.2.27 the tag `qwen4-titus-loop-pre-rebase` (`50b4006c2`). gmoroz's first CUDA numbers and the checks dated 2026-12-06
 below were taken on v0.2.27; [After the rebase](#after-the-rebase-2026-12-07) has the re-run on v0.2.28.
@@ -40,7 +41,8 @@ strata-q4-lite --serve --model Qwen4-35B-A3B-Balanced.strata --ple-gguf Qwen4-35
   Strata's server passes the field through (`serve/server.py`, `server_parts/http_api.py`; the run config's
   `sampling` block takes it too); an engine without a Loop4-HC adapter answers it with an error, and the server leaves it
   out for such engines.
-- The run config, as for Titus's adapter: the flags in `args`, `qwen4_loop` = the adapter path (the server drops loop
+- Use [this fork's server and a separate profile](QWEN4_TITUS_LOOP.md#4-set-up-the-server-stratas-control-app).
+  Set `fork_q4lite` to true and point `exe` at the standalone build. As for Titus's adapter, use the flags in `args`, `qwen4_loop` = the adapter path (the server drops loop
   flags without it), and `STRATA_Q4_LOOP_MTP_FILE=<MTP.strata>` in `env` for the MTP drafter under the loop.
 - LoopCD (`loop_cd_omega`) is not ported to this engine (Talus has it); a sidecar with a nonzero omega is refused.
 - Outside `--serve`, `--loop-prompt-split on` applies to the `--ids` / `--ids-file` / `--prompts` runs too: the prompt

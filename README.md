@@ -26,8 +26,17 @@
 ## This fork: what it adds
 
 This is [aiordanescu/Strata](https://github.com/aiordanescu/Strata), a fork of
-[Niko1221/Strata](https://github.com/Niko1221/Strata). Branch `qwen4-titus-loop` = Strata `main` (`3c18849d1`, v0.2.29 + the Control 0.1.78 Intel merge; rebased 2026-12-08, earlier
-bases are the tags `qwen4-titus-loop-pre-rebase-1208` (v0.2.28 + 65) and `qwen4-titus-loop-pre-rebase` (v0.2.27)) plus the features below (build this one; [NVIDIA quickstart](docs/QWEN4_TITUS_LOOP.md#nvidia-quickstart-linux)); `main` mirrors upstream. Experimental; run on one RX 6900 XT (gfx1030) and, by cobra91, on one RTX 5080 (Windows, CUDA 13.4: adapter complete, drafter under the loop exact,
+[Niko1221/Strata](https://github.com/Niko1221/Strata). Branch `qwen4-titus-loop` includes upstream v0.2.35
+(`1503ce9f3`) and the features below.
+
+Build the standalone engine and use this fork's server for the loop adapters
+([NVIDIA quickstart](docs/QWEN4_TITUS_LOOP.md#nvidia-quickstart-linux)). Upstream packages now use the main engine.
+Keep a separate profile with `"fork_q4lite": true` and the path to your own `strata-q4-lite` executable.
+
+**Validation scope.** The GPU results below are from earlier revisions. The v0.2.35 merge has CPU and mock-server
+checks only. CUDA and HIP builds, adapter parity and performance still need hardware validation.
+
+Earlier builds were run on one RX 6900 XT (gfx1030) and, by cobra91, on one RTX 5080 (Windows, CUDA 13.4: adapter complete, drafter under the loop exact,
 50.6 → 84–95 tok/s at T=3); since 2026-12-06 also built and run on AMD Strix Halo (gfx1151) with the Loop4-HC v3.0 adapter.
 Qwen's 2026-12-07 MTP head (strata-engine `Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`, revision `be0314cb8e86`, SHA-256
 `33251c4b…4632248`) works as the drafter under either loop: on the RX 6900 XT, T=3 code decode 34.2 → 36.6 tok/s (Titus),
@@ -139,7 +148,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.29-windows-x64-setup.exe` · `Strata-0.2.29-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.35-windows-x64-setup.exe` · `Strata-0.2.35-linux-x86_64.AppImage` · `Strata-0.2.35-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">

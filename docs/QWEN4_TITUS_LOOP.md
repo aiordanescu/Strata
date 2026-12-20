@@ -7,7 +7,8 @@ Jason Titus's looped adapter, [sliderforthewin/Looped-Qwen4-35B-A3B](https://hug
 (MIT, from [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)), in place of Strata's own Loop
 add-on. Stock behaviour without an adapter is unchanged, and Strata's own `strata_dual_coda_loop_v1` file still loads.
 
-Base: Niko1221/Strata `main` at `3c18849d1` (v0.2.29 + the Control 0.1.78 Intel merge), rebased 2026-12-08
+This branch includes Niko1221/Strata v0.2.35 (`1503ce9f3`). The GPU checks and measurements below predate that merge.
+The previous base was `3c18849d1` (v0.2.29 with Control 0.1.78), rebased 2026-12-08
 ([checks and numbers](#rebased-on-v0229-and-qwens-new-mtp-head-rx-6900-xt-2026-12-08)). Earlier bases are tags: `qwen4-titus-loop-pre-rebase-1208`
 (`abc6b5428`, on `209be8e61`, v0.2.28 + 65) and `qwen4-titus-loop-pre-rebase` (on v0.2.27 `117c554a8`, where the checks and
 numbers below dated before 2026-12-07 were taken). The adapter math is ported from our Talus fork
@@ -74,9 +75,9 @@ The tokenizer has to sit next to the pack (`tokenizer/`), or the setup in step 4
 
 ### 4. Set up the server (Strata's control app)
 
-Get the control app from the upstream v0.2.29 release (this branch's base). It brings its own Python and the
-OpenAI-compatible server (on the RX 6900 XT we run this branch's own `terminal/` with that Python: the same code plus
-Loop4-HC's request key):
+Use the older Control package below only to prepare a standalone engine profile and tokenizer.
+Skip this setup if you already have such a profile. Since v0.2.34, upstream packages move old profiles to the
+main engine. Keep your fork profile outside the managed installation and serve it with this checkout.
 
 ```sh
 mkdir -p ~/strata-control && cd ~/strata-control
@@ -98,14 +99,18 @@ Find the run config it wrote (`install/strata-qwen4-35b-a3b-balanced.json` under
 CFG=$(find ~ -path "*install/strata-qwen4-35b-a3b-*.json" 2>/dev/null | head -1); echo "$CFG"
 ```
 
-Point that config at your engine and turn the loop on, with Titus's adapter at T=3 here:
+Check that this profile names the right pack. Make a separate copy and point it at your engine.
+This example uses Titus's adapter at T=3.
 
 ```sh
+cp -i "$CFG" ~/strata-models/qwen4/fork-q4lite.json
+CFG=~/strata-models/qwen4/fork-q4lite.json
 python3 - "$CFG" ~/Strata/build-q4lite-cuda/strata-q4-lite ~/strata-models/qwen4/titus/ckpt_best_alesha_v3.safetensors 3 <<'PY'
 import json, sys
 cfg, exe, adapter, passes = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 d = json.load(open(cfg))
 d["exe"] = exe
+d["fork_q4lite"] = True
 a = d["args"]
 for flag in ("--loop-adapter", "--loop-passes"):   # drop old loop flags if present
     while flag in a: i = a.index(flag); del a[i:i+2]
@@ -137,7 +142,10 @@ engine picks the code path from the file's format. For **stock**, remove `--loop
 ### 5. Serve and test
 
 ```sh
-~/strata-control/*/bin/strata serve --profile "$CFG" --host 127.0.0.1 --port 8081
+cd ~/Strata
+python3 -m venv .venv
+.venv/bin/python -m pip install -r terminal/requirements.txt
+.venv/bin/python terminal/serve/server.py --engine strata --config "$CFG" --host 127.0.0.1 --port 8081
 ```
 
 From another terminal:

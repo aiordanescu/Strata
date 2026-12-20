@@ -113,7 +113,7 @@ class Harness:
         model_file.write_bytes(b"STRATA\x00\x01")
         ple = tmp / "Qwen4-35B-A3B-PLE-Q4.gguf"
         ple.write_bytes(b"GGUF")
-        cfg = {"exe": str(self.exe), "arch": "qwen4exp_q4_lite", "tokenizer": str(self.tok_dir), "model_name": "qwen4-35b-a3b-compact",
+        cfg = {"backend": "hip", "fork_q4lite": True, "exe": str(self.exe), "arch": "qwen4exp_q4_lite", "tokenizer": str(self.tok_dir), "model_name": "qwen4-35b-a3b-compact",
                "args": ["--model", str(model_file), "--ple-gguf", str(ple), "--max-ctx", "32768", *(extra_args or [])],
                "host": "127.0.0.1", "port": self.port, "open_browser": False}
         cfg.update(cfg_extra or {})
@@ -284,6 +284,30 @@ class Serve(unittest.TestCase):
         p = Path(d.name) / "Qwen4-35B-A3B-Loop.safetensors"
         p.write_bytes(b"x")
         return str(p)
+
+    def test_fork_loop4hc_prompt_split(self):
+        adapter = self.loop_file()
+        h = self.run_harness(cfg_extra={"qwen4_loop": adapter, "loop_direct_t1": False},
+                             extra_args=["--loop-adapter", adapter, "--loop-passes", "3",
+                                         "--loop-expert-weight", "2", "--loop-prompt-split", "on"],
+                             env={"Q4S_MOCK_LOOP4HC": "1"})
+        argv = Path(str(h.record_path) + ".argv").read_text(encoding="utf-8").split()
+        for flag, value in (("--loop-prompt-split", "on"), ("--loop-expert-weight", "2"), ("--loop-passes", "3")):
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+        ask(h, reasoning_effort="off")
+        self.assertNotIn("loop_passes=1", h.gens()[-1][0])
+        for split in (True, False):
+            ask(h, loop_prompt_split=split, loop_passes=3)
+            self.assertIn(f"loop_prompt_split={int(split)}", h.gens()[-1][0])
+            self.assertIn("loop_passes=3", h.gens()[-1][0])
+
+    def test_titus_profile_keeps_its_engine_without_the_new_marker(self):
+        adapter = self.loop_file()
+        h = self.run_harness(cfg_extra={"fork_q4lite": False, "qwen4_loop": adapter},
+                             extra_args=["--loop-adapter", adapter, "--loop-passes", "3"])
+        ask(h, loop_passes=3, loop_prompt_split=True)
+        self.assertIn("loop_passes=3", h.gens()[-1][0])
+        self.assertFalse(any(k.startswith("loop_prompt_split=") for k in h.gens()[-1][0]))
 
     def test_loop_on_starts_with_the_two_flags_and_a_thinking_off_request_runs_the_stock_pass(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>",), cfg_extra={"qwen4_loop": self.loop_file()})
