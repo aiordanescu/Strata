@@ -18187,7 +18187,7 @@
     "docs/AMD_HIP.md:325",
     "docs/AMD_HIP.md:818",
     "docs/INTEL.md:635",
-    "docs/LOOPED_ADAPTER.md:66",
+    "docs/LOOPED_ADAPTER.md:82",
     "docs/MAC.md:145",
     "docs/MAC.md:296",
     "docs/QUANTS.md:166",
@@ -44720,6 +44720,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LOOP_VHEAD_ORDER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/loop_adapter.cu",
+     "line": 735,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOPED_ADAPTER.md:70"
+   ],
+   "first_commit": "50df20f586",
+   "first_date": "2026-12-20",
+   "since": null,
+   "last_commit": "50df20f586",
+   "last_date": "2026-12-20",
+   "status": "rollback",
+   "owner": "loop_adapter",
+   "note": "Use asis to keep the checkpoint value-head order for comparisons. The CUDA loop adapter tiles GDN LoRAs in GGUF order by default. See docs/LOOPED_ADAPTER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MANIFEST",
    "backends": [
     "cuda-hip"
@@ -51490,7 +51525,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/LOOPED_ADAPTER.md:66"
+    "docs/LOOPED_ADAPTER.md:82"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -64288,7 +64323,7 @@
     "docs/RDNA2_GFX1030.md:40",
     "docs/RDNA2_GFX1030.md:54",
     "docs/RDNA2_GFX1030.md:56",
-    "README.md:54"
+    "README.md:66"
    ],
    "first_commit": "6f97ef1a2b",
    "first_date": "2026-12-08",
@@ -67056,7 +67091,7 @@
     "docs/LOOP4HC.md:201",
     "docs/LOOP4HC.md:333",
     "docs/LOOP4HC.md:343",
-    "README.md:48"
+    "README.md:60"
    ],
    "first_commit": "968040ac1d",
    "first_date": "2026-12-08",
@@ -67542,7 +67577,7 @@
    "doc_mentions": [
     "docs/LOOP4HC.md:283",
     "docs/LOOP4HC.md:307",
-    "README.md:47"
+    "README.md:59"
    ],
    "first_commit": "0406f82b35",
    "first_date": "2026-12-08",
@@ -69873,7 +69908,7 @@
     "docs/LOOP4HC.md:325",
     "docs/LOOP4HC.md:421",
     "docs/QWEN4_TITUS_LOOP.md:204",
-    "README.md:51"
+    "README.md:63"
    ],
    "first_commit": "31094bc4cf",
    "first_date": "2026-12-09",
@@ -70020,7 +70055,7 @@
     "docs/LOOP4HC.md:380",
     "docs/QWEN4_TITUS_LOOP.md:204",
     "docs/QWEN4_TITUS_LOOP.md:447",
-    "README.md:51"
+    "README.md:63"
    ],
    "first_commit": "31094bc4cf",
    "first_date": "2026-12-09",
@@ -80006,7 +80041,7 @@
     "docs/DETAILS.md:1259",
     "docs/DETAILS.md:1757",
     "docs/DOCKER.md:161",
-    "docs/LOOPED_ADAPTER.md:66",
+    "docs/LOOPED_ADAPTER.md:82",
     "docs/NVFP4.md:71",
     "docs/NVFP4.md:72",
     "docs/NVFP4.md:258",
@@ -85675,7 +85710,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/LOOPED_ADAPTER.md:99",
+    "docs/LOOPED_ADAPTER.md:115",
     "docs/MULTI_GPU.md:155",
     "docs/MULTI_GPU.md:174",
     "docs/MULTI_GPU.md:298",

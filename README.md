@@ -33,7 +33,10 @@
   [128K Q8 settings, DFlash checks and measurements](docs/bench-results/muse-rdna2-128k/README.md).
   The 128K runs used short prompts. Full-window retrieval remains untested.
 
-Use `main` for both. The [Qwen branch](https://github.com/aiordanescu/Strata/tree/qwen4-titus-loop),
+The fork also carries the [CUDA fix for Qwen3.8 GDN adapter weights](docs/LOOPED_ADAPTER.md#gdn-value-head-order)
+([upstream review](https://github.com/Niko1221/Strata/pull/8548)).
+
+Use `main` for both builds. The [Qwen branch](https://github.com/aiordanescu/Strata/tree/qwen4-titus-loop),
 [Muse HIP](https://github.com/aiordanescu/Strata/tree/muse-glimmer-rdna2),
 [vision](https://github.com/aiordanescu/Strata/tree/muse-glimmer-rdna2-vision) and
 [tuning](https://github.com/aiordanescu/Strata/tree/muse-rdna2-128k-tuning) branches remain available for existing links.

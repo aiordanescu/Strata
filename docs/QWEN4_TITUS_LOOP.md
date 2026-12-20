@@ -47,7 +47,7 @@ Pick the arch for your card: RTX 30 = `86`, RTX 40 = `89`, RTX 50 = `120`. For a
 tried.
 
 ```sh
-git clone -b qwen4-titus-loop https://github.com/aiordanescu/Strata
+git clone -b main https://github.com/aiordanescu/Strata
 cd Strata
 CUDA_ARCHS=89 tools/qwen4-titus/check_q4lite_cuda.sh build-q4lite-cuda   # despite the name, this is the real build
 ls -l build-q4lite-cuda/strata-q4-lite                                    # your engine
