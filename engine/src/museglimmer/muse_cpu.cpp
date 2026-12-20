@@ -5,8 +5,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#include "muse_cpu_q8.hpp"
 
 namespace {
 
@@ -64,6 +67,36 @@ float dot_q4(const uint8_t* row, const float* x, int width) {
     return _mm_cvtss_f32(_mm_add_ss(pair, _mm_shuffle_ps(pair, pair, 0x55)));
 }
 
+// Use one quantized copy of each input for both projections. The single
+// thread entering the function owns scratch, shared via ordinary pointers.
+void ffn_q8(const uint8_t* gate, const uint8_t* up, const uint8_t* down,
+            const float* x, float* y, int N, int FF, float* hidden) {
+    using namespace muse_cpu_q8;
+    const int in_blocks = N / kBlock, out_blocks = FF / kBlock;
+    const size_t in_stride = size_t(in_blocks) * kBytes;
+    const size_t out_stride = size_t(out_blocks) * kBytes;
+    thread_local std::vector<Block> blocks;
+    blocks.resize(std::max(in_blocks, out_blocks));
+    Block* q = blocks.data();
+    for (int i = 0; i < in_blocks; ++i) quantize(x + i * kBlock, q[i]);
+#pragma omp parallel
+    {
+#pragma omp for schedule(static)
+        for (int i = 0; i < FF; ++i) {
+            const float g = dot(gate + i * in_stride, q, in_blocks);
+            const float u = dot(up + i * in_stride, q, in_blocks);
+            hidden[i] = (g / (1.f + std::exp(-g))) * u;
+        }
+        // Both implicit barriers are required. Finish reading q before
+        // reusing it, then publish every hidden block before the down dot.
+#pragma omp for schedule(static)
+        for (int i = 0; i < out_blocks; ++i) quantize(hidden + i * kBlock, q[i]);
+#pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i)
+            y[i] = dot(down + i * out_stride, q, out_blocks);
+    }
+}
+
 }  // namespace
 
 // One token. The caller checks the three Q4_K tensors and block-aligned
@@ -75,6 +108,9 @@ void muse_cpu_ffn(const uint8_t* gate, const uint8_t* up, const uint8_t* down,
     thread_local std::vector<float> scratch;
     scratch.resize(FF);
     float* hidden = scratch.data();
+    const char* mode = std::getenv("MUSE_CPU_FFN_Q8");
+    if (mode && std::strcmp(mode, "1") == 0)
+        return ffn_q8(gate, up, down, x, y, N, FF, hidden);
 #pragma omp parallel
     {
 #pragma omp for schedule(static)
