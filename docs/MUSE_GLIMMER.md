@@ -183,7 +183,7 @@ The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
   per projection group for an AVX2 integer dot product. This can change
   outputs. Leave it unset for the original floating-point CPU path.
 * `MUSE_PREFIX_CACHE=1` reports reuse and compares projected image bytes
-  before sharing a prefix. Resend images each turn. With Q8 and no draft,
+  before sharing a prefix. Resend images each turn. With Q8,
   the server can keep two host snapshots of the sliding layers for long
   prompts, before wrap and at prompt end. It skips snapshots above 128
   MiB each. A miss beyond safe rewind falls back to a fresh prefill.
@@ -204,8 +204,9 @@ The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
   seed, filters and reply penalties. The first mismatch becomes the next
   token. Later proposals consume no draws. This preserves sampling for the
   same logits, though batched arithmetic can change logits. Prefix reuse
-  requires valid target and assistant windows. Evicted history forces a
-  fresh prefill. Host checkpoints are disabled with the assistant.
+  requires valid target and assistant windows. With MUSE_PREFIX_CACHE=1,
+  a Q8 snapshot includes both rings and the assistant write positions.
+  When neither live nor saved windows suffice, prefill starts over.
   Serve mode reports proposal, acceptance and reuse counts in timings with this
   flag. Compare IDs and wall time at matched settings. Low acceptance can
   make speculation slower. The CLI remains greedy.

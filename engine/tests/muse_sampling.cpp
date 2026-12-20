@@ -101,6 +101,12 @@ static void rewind() {
         assert(span.rewind(pos - 11, pos - 2, w, ring) == expected);
         if (!expected) assert(span.written == 0);
     }
+    // Target can still rewind 100 rows here. An early draft query
+    // requires the checkpoint, a longer suffix can refill live taps.
+    DraftSpan masked{2341, 2357};
+    assert(masked.required_oldest(166, 2250, w, ring) == 293);
+    assert(masked.required_oldest(166, 2340, w, ring) == 166);
+    assert(masked.required_oldest(310, 2250, w, ring) == 310);
     DraftSpan span{4096, 4100};
     assert(span.rewind(4097, 4100, w, ring) == 0);
     assert(span.end == 0 && span.written == 0);

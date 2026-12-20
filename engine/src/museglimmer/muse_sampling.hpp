@@ -90,6 +90,12 @@ struct DraftSpan {
 
     void record(int exclusive_end) { written = std::max(written, exclusive_end); }
 
+    int required_oldest(int target_oldest, int first_query, int window, int ring) const {
+        const int oldest = std::max(0, written - ring);
+        return std::max(0, first_query + 1 - window) < oldest
+            ? std::max(target_oldest, oldest) : target_oldest;
+    }
+
     // Prefill only projects target features into the draft ring. The first
     // draft attention query comes after the entire new prompt, so the
     // prompt suffix may refill rows that were lost to mask writes.

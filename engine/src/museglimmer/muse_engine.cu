@@ -429,23 +429,42 @@ int serve(const Model& m, const State& state0, int chunk) {
     std::vector<float> cached_rows;
     prefix::Checkpoints checkpoints;
     bool checkpoint = prefix_cache && ring && s.kv8;
-#ifdef STRATA_MUSE_DFLASH
-    // Draft taps have an independent ring. Only rewind both live rings
-    // together, never restore the target alone.
-    if (g_dflash) checkpoint = false;
-#endif
     const size_t layer_bytes = (size_t)ring * kv8_stride((int)m.n_head_kv, (int)m.head_dim);
-    const size_t snapshot_bytes = 2 * layer_bytes * std::count(s.ring.begin(), s.ring.end(), ring);
+    size_t snapshot_bytes = 2 * layer_bytes * std::count(s.ring.begin(), s.ring.end(), ring);
+    int checkpoint_ring = ring;
+#ifdef STRATA_MUSE_DFLASH
+    constexpr size_t draft_bytes = sizeof(__half) * df::Ring * df::KV;
+    if (g_dflash) {
+        // Both rings must refer to the same history. Save the physical
+        // high-water mark as well as the accepted end of the draft taps.
+        checkpoint &= sampled_dflash && m.swa == df::Window;
+        checkpoint_ring = std::min(ring, df::Ring);
+        snapshot_bytes += sizeof(DraftSpan) + 2 * df::Layers * draft_bytes;
+    }
+#endif
     if (snapshot_bytes > (128u << 20)) checkpoint = false;
     auto transfer = [&](uint8_t* host, bool save) {
+        auto copy = [&](void* device, size_t bytes) {
+            if (save) CK(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost));
+            else CK(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice));
+            host += bytes;
+        };
         for (size_t l = 0; l < s.ring.size(); ++l) {
             if (!s.ring[l]) continue;
-            for (void* device : {s.kc[l], s.vc[l]}) {
-                if (save) CK(cudaMemcpy(host, device, layer_bytes, cudaMemcpyDeviceToHost));
-                else CK(cudaMemcpy(device, host, layer_bytes, cudaMemcpyHostToDevice));
-                host += layer_bytes;
+            copy(s.kc[l], layer_bytes);
+            copy(s.vc[l], layer_bytes);
+        }
+#ifdef STRATA_MUSE_DFLASH
+        if (g_dflash) {
+            if (save) std::memcpy(host, &g_dflash->span, sizeof(DraftSpan));
+            else std::memcpy(&g_dflash->span, host, sizeof(DraftSpan));
+            host += sizeof(DraftSpan);
+            for (int l = 0; l < df::Layers; ++l) {
+                copy(g_dflash->kc[l], draft_bytes);
+                copy(g_dflash->vc[l], draft_bytes);
             }
         }
+#endif
     };
     std::string line;
     std::vector<float> lg((size_t) m.n_vocab);
@@ -494,6 +513,12 @@ int serve(const Model& m, const State& state0, int chunk) {
         // A matching token prefix is insufficient after a rewind: the first
         // new query needs [reuse + 1 - swa, reuse). Rebuild if any of that
         // window has been evicted. A shorter turn cannot undo an eviction.
+#ifdef STRATA_MUSE_DFLASH
+        // A live draft can refill missing rows from the prompt suffix.
+        // Only force checkpoint lookup when that suffix is too short.
+        if (checkpoint && g_dflash)
+            oldest_swa = g_dflash->span.required_oldest(oldest_swa, (int)r.ids.size(), df::Window, df::Ring);
+#endif
         if (checkpoint) reuse = checkpoints.rewind(reuse, oldest_swa, m.swa, transfer);
         else if (!prefix::available(reuse, oldest_swa, m.swa)) reuse = 0;
 #ifdef STRATA_MUSE_DFLASH
@@ -543,9 +568,16 @@ int serve(const Model& m, const State& state0, int chunk) {
             const std::size_t end = std::min(r.ids.size(), done + (std::size_t) chunk);
             const auto chunk_start = std::chrono::steady_clock::now();
             forward_batch(m, s, r.ids.data() + done, (int) (end - done), end == r.ids.size(), rows.empty() ? nullptr : &pixels);
-            if (checkpoint && r.cache_prompt && r.ids.size() + r.max_new > (size_t)ring)
-                checkpoints.capture(end, std::max(oldest_swa, s.pos - ring), ring, chunk,
+            if (checkpoint && r.cache_prompt && r.ids.size() + r.max_new > (size_t)checkpoint_ring) {
+                int oldest = std::max(oldest_swa, s.pos - ring);
+#ifdef STRATA_MUSE_DFLASH
+                // A snapshot must support a rewind without knowing the
+                // future prompt length. Require both windows at resume.
+                if (g_dflash) oldest = std::max(oldest, g_dflash->span.written - df::Ring);
+#endif
+                checkpoints.capture(end, oldest, checkpoint_ring, chunk,
                                     end == r.ids.size(), snapshot_bytes, transfer);
+            }
             if (duty < 100 && end < r.ids.size())
                 std::this_thread::sleep_for((std::chrono::steady_clock::now() - chunk_start) * (100 - duty) / duty);
             for (; done < end; ++done) cached.push_back(r.ids[done]);
