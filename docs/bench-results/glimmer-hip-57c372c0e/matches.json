@@ -1,0 +1,23 @@
+{
+  "commit": "57c372c0e8b5d262b64b99c4d4c198323f17d2c2",
+  "cases": [
+    {
+      "case": "code",
+      "input_tokens": 20,
+      "matched_output_tokens": 64,
+      "sha256_compact_json": "77cb217d9cd4da609734283f9aeff61cc770a965f2bb98c2618d7fb6eac80a10"
+    },
+    {
+      "case": "prose",
+      "input_tokens": 20,
+      "matched_output_tokens": 64,
+      "sha256_compact_json": "32ae6e8101fe49f83d782ead655098f87930a8187a625405ba3724232c396a68"
+    },
+    {
+      "case": "tool",
+      "input_tokens": 689,
+      "matched_output_tokens": 72,
+      "sha256_compact_json": "6a5750346ddd78185bc497cd67cc4edcb82b2a4dd6512fb1fd31a98cc8edf098"
+    }
+  ]
+}
