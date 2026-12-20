@@ -1,6 +1,6 @@
 # Muse Glimmer 30B: host-RAM FFN tiering and the sliding-window KV ring
 
-`strata-muse` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA) runs the dense 52-layer Muse
+`strata-muse` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA or HIP) runs the dense 52-layer Muse
 Glimmer pack (`muse-glimmer`). The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card
 leaves barely a gibibyte for K / V. Two things buy that headroom back without changing a single
 number in the forward:
@@ -144,3 +144,51 @@ tool_call_id`. Missing or ambiguous IDs are never guessed.
 These numbers are the exactness reference's naive path: one CUDA block per output row, no batched
 rows, no graph capture. They are not a claim about the engine's final speed and should not be
 compared against llama.cpp figures on this model yet.
+
+## Experimental Linux HIP build for gfx1030
+
+This fork preserves TheArchitectit's cumulative Niko1221/Strata drafts
+[#10413](https://github.com/Niko1221/Strata/pull/10413),
+[#10414](https://github.com/Niko1221/Strata/pull/10414) and
+[#10415](https://github.com/Niko1221/Strata/pull/10415) at
+`02f82c68ca2bbb248dfa946369bb04baf8c36abc`. The draft server protocol,
+GGUF reader, KV ring, tiering and CUDA kernels are the starting point.
+
+With a working ROCm toolchain, add the following flags to the Linux HIP
+configure command in [AMD_HIP.md](AMD_HIP.md). Use an empty build directory.
+
+```sh
+cmake -S engine -B build-muse -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+  -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_MUSE_CPU_FFN=ON -DSTRATA_BUILD_TESTS=OFF
+cmake --build build-muse --target strata-muse strata-muse-ref -j 8
+```
+
+The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
+`-DSTRATA_MUSE_CPU_FFN=ON` to remove that dependency. No Muse target is built by default.
+
+* `MUSE_HOST_EMBED=1` maps the input embedding on the host. On the official 1.5 Q4_K
+  pack this saves 756,467,712 device bytes and transfers only the selected rows.
+* `MUSE_HIP_Q4=1` uses wave32 signed integer dot products with Q8 activations.
+  This changes rounding compared with the generic floating-point projection.
+  Groups of four rows share weights during speculative decoding. Larger prompts
+  use a separate tiled kernel. Neither path requires WMMA.
+* `MUSE_CPU_FFN=1` runs cold Q4_K FFNs on the CPU during ordinary single-token
+  decode. Set `OMP_NUM_THREADS` to tune it. Batched prompt and speculative
+  verification still stream the cold weights to the GPU.
+* `--dflash FILE --draft-tokens 4` loads the official Meta assistant on HIP.
+  Use 1 to 15 proposals and a chunk of at least 16. Reserve space for the
+  assistant by reducing `--tier-hot`. Keep the same flags for a paired plain run.
+  The assistant processes a whole block even when only a few proposals are used.
+  The target checks them in one causal batch and commits the matching prefix.
+  It rolls back rejected positions without copying KV. Serve mode rebuilds
+  each prompt with DFlash and uses speculation only at zero temperature.
+  The CLI reports proposed and accepted counts. A nonzero count alone does
+  not show a speed gain. Compare generated IDs and wall time too.
+
+DFlash algorithm references include LeoStehlik/skeptikal-strata tag
+`skeptikal-techie-v0.2.34-glimmer-1.5-gfx1151` and Francesco Moca's
+[Gufo extension](https://github.com/franzmoca/muse-glimmer-gufo-extension/tree/ba4ba6727473771e0e7956dd0dfa69ec6d1c5caf).
+See [Gufo's MIT notice](../engine/src/museglimmer/LICENSE.gufo).
+The HIP code uses Strata's own projections and GGUF reader. No model files
+or external worker binaries are included.

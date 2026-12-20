@@ -7,6 +7,10 @@
 
 #include "strata/qwen35/sampling.hpp"
 
+#ifdef __HIPCC__
+#define STRATA_MUSE_DFLASH
+#include <memory>
+#endif
 #include "muse_impl.cuh"
 
 #include <atomic>
@@ -353,6 +357,57 @@ bool parse_gen(const std::string& line, Request& r, std::string& err) {
     return true;
 }
 
+#ifdef STRATA_MUSE_DFLASH
+// Commit the anchor and only the longest draft prefix matching the target.
+// forward_batch leaves the residuals for all rows in xb. Rejecting a suffix
+// rewinds both rings logically. Their extra rows protect the accepted window.
+struct Verify {
+    int limit, proposed = 0, accepted = 0;
+    float* rows = nullptr;
+    std::vector<float> scores;
+
+    void init(const Model& m, int n) {
+        limit = n;
+        scores.resize((size_t)(limit + 1) * m.n_vocab);
+        rows = dalloc(scores.size());
+    }
+
+    std::vector<int> step(const Model& m, State& s, int anchor, int remaining,
+                          const Sampling* sampling = nullptr, const std::vector<int32_t>* history = nullptr) {
+        const int pos = s.pos;
+        auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1));
+        proposed += (int)ids.size();
+        ids.insert(ids.begin(), anchor);
+        const int n = (int)ids.size(), vocab = (int)m.n_vocab, width = (int)m.n_embd;
+        forward_batch(m, s, ids.data(), n, false);
+        k_rms<<<n, kThreads>>>(s.xb, m.F("output_norm.weight"), s.hb, width, m.eps);
+        gemm_rows(m.W("output.weight"), s.hb, rows, n);
+        k_scale<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.logit_scale);
+        if (m.softcap > 0.f) k_softcap<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.softcap);
+        CK(cudaMemcpy(scores.data(), rows, (size_t)n*vocab*sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<int32_t> hist;
+        if (history) hist = *history;
+        int keep = 1;
+        for (; keep < n; ++keep) {
+            auto begin = scores.begin() + (size_t)(keep - 1)*vocab;
+            for (auto it = begin; it != begin + vocab; ++it)
+                if (!std::isfinite(*it)) DFlash::fail("nonfinite target logit");
+            if (sampling) {
+                if (keep > 1) hist.push_back(ids[keep - 1]);
+                std::vector<float> adjusted(begin, begin + vocab);
+                strata::qwen35::apply_penalties(adjusted, *sampling, hist);
+                if (ids[keep] != std::max_element(adjusted.begin(), adjusted.end()) - adjusted.begin()) break;
+            } else if (ids[keep] != std::max_element(begin, begin + vocab) - begin) break;
+        }
+        CK(cudaMemcpy(s.logits, rows + (size_t)(keep-1)*vocab, vocab*sizeof(float), cudaMemcpyDeviceToDevice));
+        s.pos = pos + keep;
+        accepted += keep - 1;
+        ids.resize(keep);
+        return ids;
+    }
+} verify;
+#endif
+
 int serve(const Model& m, const State& state0, int chunk) {
     State s = state0;
     std::printf("READY %d stop\n", s.ctx);
@@ -404,6 +459,13 @@ int serve(const Model& m, const State& state0, int chunk) {
         // new query needs [reuse + 1 - swa, reuse). Rebuild if any of that
         // window has been evicted. A shorter turn cannot undo an eviction.
         if (oldest_swa > 0 && (int64_t) reuse + 1 - m.swa < oldest_swa) reuse = 0;
+#ifdef STRATA_MUSE_DFLASH
+        if (g_dflash) {
+            g_dflash->reset();
+            reuse = 0;
+            verify.accepted = verify.proposed = 0;
+        }
+#endif
         if (reuse == 0) oldest_swa = 0;
         s.pos = (int) reuse;
         cached.resize(reuse);
@@ -456,6 +518,23 @@ int serve(const Model& m, const State& state0, int chunk) {
                 ++produced;
                 hist.push_back((int32_t) id);
                 if (id == m.eos && !r.ignore_eos) { finish = "stop"; break; }
+#ifdef STRATA_MUSE_DFLASH
+                if (g_dflash && r.smp.temperature <= 0.f) {
+                    const auto block = verify.step(m, s, (int)id, (int)(r.max_new-produced+1), &r.smp, &hist);
+                    cached.push_back((int32_t)id);
+                    for (size_t j = 1; j < block.size(); ++j) {
+                        const int t = block[j];
+                        std::printf("T %d\n", t);
+                        ++produced;
+                        hist.push_back(t);
+                        cached.push_back(t);
+                        if (t == m.eos && !r.ignore_eos) { finish = "stop"; break; }
+                    }
+                    std::fflush(stdout);
+                    if (std::strcmp(finish, "stop") == 0) break;
+                    continue;
+                }
+#endif
                 forward(m, s, (int) id);
                 cached.push_back((int32_t) id);
             }
@@ -479,6 +558,10 @@ int run(int argc, char** argv) {
     if (const char* e = std::getenv("MUSE_IQ4_SPLIT")) g_iq4rp = *e && *e != '0';
     int tier_slots = 2;
     if (const char* e = std::getenv("MUSE_TIER_SLOTS")) tier_slots = std::atoi(e);
+#ifdef STRATA_MUSE_DFLASH
+    std::string assistant;
+    int draft_tokens = 4;
+#endif
     std::string model_path, tokens_s;
     int n_gen = 64, ctx = 8192, chunk = 512, tier_hot = -1;
     bool serve_mode = false;
@@ -498,6 +581,10 @@ int run(int argc, char** argv) {
             return export_tokenizer(path, dir);
         }
         if (a == "--model" || a == "--native") model_path = next();
+#ifdef STRATA_MUSE_DFLASH
+        else if (a == "--dflash") assistant = next();
+        else if (a == "--draft-tokens") draft_tokens = std::atoi(next().c_str());
+#endif
         else if (a == "--serve") serve_mode = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--max-new") n_gen = std::atoi(next().c_str());
@@ -614,6 +701,25 @@ int run(int argc, char** argv) {
     s.kv8 = kv_mode == 2;
     s.kv4 = kv_mode == 3;
     init_state(m, s, chunk);
+#ifdef STRATA_MUSE_DFLASH
+    std::unique_ptr<DFlash> draft;
+    if (!assistant.empty()) {
+        CK(cudaMemGetInfo(&free_b, &total_b));
+        if (chunk < 16 || chunk > 65535 || draft_tokens < 1 || draft_tokens > 15 ||
+            m.n_ff != df::F || free_b < (size_t(2100) << 20) + size_t(chunk)*2*df::N*sizeof(float)) {
+            std::fprintf(stderr, "DFlash requires --chunk 16..65535, --draft-tokens 1..15, Muse 1.5 and 2.1 GiB free\n");
+            return 2;
+        }
+        try {
+            draft.reset(new DFlash(m, assistant));
+            g_dflash = draft.get();
+            verify.init(m, draft_tokens);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "DFlash: %s\n", e.what());
+            return 1;
+        }
+    }
+#endif
     CK(cudaMemGetInfo(&free_b, &total_b));
     std::fprintf(stderr, "strata-muse: ready: %s K / V at %d positions, %.2f GiB free of %.2f GiB\n",
                  kv_mode < 3 ? (kv_mode == 0 ? "fp32" : kv_mode == 1 ? "fp16" : "q8") : "q4", ctx, (double) free_b / (1 << 30),
@@ -679,7 +785,11 @@ int run(int argc, char** argv) {
             return 2;
         }
     std::vector<float> lg((size_t) m.n_vocab);
-    std::mt19937_64 rng(0);
+    if (n_gen < 0 || ids.size() + (size_t)n_gen > (size_t)s.ctx) {
+        std::fprintf(stderr, "strata-muse: prompt and generation exceed context or invalid length\n");
+        return 2;
+    }
+    const auto t_pp = std::chrono::steady_clock::now();
     {
         std::size_t i = 0;
         while (i < ids.size() && s.pos < s.ctx) {
@@ -688,15 +798,33 @@ int run(int argc, char** argv) {
             i += n;
         }
     }
+    CK(cudaDeviceSynchronize());
+    std::printf("prefilled %zu tokens, %.2f t/s\n", ids.size(), 1000.0 * ids.size() / std::max(0.001, ms_since(t_pp)));
     std::vector<int> gen;
     const auto t_dec = std::chrono::steady_clock::now();
     for (int g = 0; g < n_gen && s.pos < s.ctx; ++g) {
         CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
+        for (float x : lg) if (!std::isfinite(x)) {
+            std::fprintf(stderr, "strata-muse: nonfinite logit\n");
+            return 1;
+        }
         const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+#ifdef STRATA_MUSE_DFLASH
+        if (g_dflash) {
+            const auto block = verify.step(m, s, best, n_gen - g);
+            gen.insert(gen.end(), block.begin(), block.end());
+            g += (int)block.size() - 1;
+            continue;
+        }
+#endif
         gen.push_back(best);
         forward(m, s, best);
     }
+    CK(cudaDeviceSynchronize());
     const double dec_ms = ms_since(t_dec);
+#ifdef STRATA_MUSE_DFLASH
+    if (g_dflash) std::printf("dflash proposed=%d accepted=%d\n", verify.proposed, verify.accepted);
+#endif
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\ndecoded %zu tokens, %.2f t/s\n", gen.size(), 1000.0 * (double) gen.size() / std::max(1.0, dec_ms));

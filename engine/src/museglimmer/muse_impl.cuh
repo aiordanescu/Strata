@@ -27,6 +27,10 @@
         }                                                                      \
     } while (0)
 
+#ifdef STRATA_MUSE_CPU_FFN
+void muse_cpu_ffn(const uint8_t*, const uint8_t*, const uint8_t*, const float*, float*, int, int);
+#endif
+
 namespace {
 
 enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
@@ -954,11 +958,14 @@ int8_t* g_xqb = nullptr;  // the batched form: g_xqb_rows rows of n_ff, with the
 float* g_dxqb = nullptr;
 size_t g_xqb_rows = 0;
 
-bool can_gemv_q(const Tensor& w) { return (w.type == T_IQ4_XS || w.type == T_Q6_K) && g_xq; }
+#include "muse_q4_hip.cuh"
+
+bool can_gemv_q(const Tensor& w) { return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && g_xq; }
 
 /// A projection whose activation is already in g_xq/g_dxq. Keeping this separate from gemv_rows lets Q/K/V/gate and
 /// the two FFN input projections share one quantization without changing the generic-type fallback.
 void gemv_rows_q(const Tensor& w, float* y) {
+    if (w.type == T_Q4_K) return muse_q4_hip(w, g_xq, g_dxq, y, 1);
     const int n_in = (int) w.shape[0];
     if (w.type == T_IQ4_XS)
         k_gemv_iq4<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
@@ -1142,11 +1149,12 @@ __global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const in
 }
 
 bool can_gemm_q(const Tensor& w, int nt) {
-    return (w.type == T_IQ4_XS || w.type == T_Q6_K) && nt >= 1 && g_xqb && (size_t) nt <= g_xqb_rows;
+    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && nt >= 1 && g_xqb && (size_t) nt <= g_xqb_rows;
 }
 
 /// The batched form of gemv_rows_q: g_xqb/g_dxqb already contain all nt rows of the activation.
 void gemm_rows_q(const Tensor& w, float* y, int nt) {
+    if (w.type == T_Q4_K) return muse_q4_hip(w, g_xqb, g_dxqb, y, nt);
     const int n_in = (int) w.shape[0];
     const dim3 grid((nt + kGemmToks - 1) / kGemmToks, (int) ((w.shape[1] + kGemmRows - 1) / kGemmRows));
     if (w.type == T_IQ4_XS)
@@ -1381,7 +1389,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                 err = ti.name + ": no row geometry for type " + ti.type_name();
                 return false;
             }
-            if ((w.type == T_IQ4_XS || w.type == T_Q6_K) && w.shape[0] > m.n_ff) {
+            if ((w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && w.shape[0] > m.n_ff) {
                 err = ti.name + ": input width " + std::to_string((long long) w.shape[0]) +
                       " exceeds the dp4a scratch (" + std::to_string((long long) m.n_ff) + ")";
                 return false;
@@ -1421,7 +1429,17 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                     std::atol(ti.name.c_str() + 4) >= hot_ffn)
                     cold = true;
             }
-            if (cold) {
+            // Only the selected row is fetched over PCIe. Keep output.weight on the GPU.
+            if (ti.name == "token_embd.weight" && std::getenv("MUSE_HOST_EMBED") &&
+                std::strcmp(std::getenv("MUSE_HOST_EMBED"), "1") == 0) {
+                void *host = nullptr, *device = nullptr;
+                CK(cudaHostAlloc(&host, nb, cudaHostAllocMapped));
+                std::memcpy(host, src, nb);
+                CK(cudaHostGetDevicePointer(&device, host, 0));
+                w.d = static_cast<const uint8_t*>(device);
+                w.h = static_cast<const uint8_t*>(host);
+                std::fprintf(stderr, "strata-muse: %zu MiB host embedding\n", (size_t) nb >> 20);
+            } else if (cold) {
                 const uint8_t* hp = repacked.empty() ? src : repacked.data();
                 const size_t hn = repacked.empty() ? (size_t) nb : repacked.size();
                 void* h = nullptr;
@@ -1593,6 +1611,10 @@ __global__ void k_gemv_iq4_raw(const uint8_t* W, size_t row_bytes, int n_in, flo
 }
 
 int g_btime = -1;   // MUSE_BTIME=1: the engine reports its sections
+#if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
+#include "muse_dflash.cuh"
+#endif
+
 static inline bool btime_on() {
     if (g_btime < 0) g_btime = std::getenv("MUSE_BTIME") ? 1 : 0;
     return g_btime > 0;
@@ -1607,7 +1629,12 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
     // the tiered layers, in order: each layer's three FFN tensors land in one scratch blob, and the next layer's
     // copy runs under the current layer's multiplies
     std::vector<int64_t> tl;
-    if (m.hot_ffn >= 0)
+    bool cpu = false;
+#ifdef STRATA_MUSE_CPU_FFN
+    const char* mode = std::getenv("MUSE_CPU_FFN");
+    cpu = mode && std::strcmp(mode, "1") == 0 && m.hot_ffn >= 0;
+#endif
+    if (!cpu && m.hot_ffn >= 0)
         for (int64_t l = m.hot_ffn; l < m.n_layers; ++l) tl.push_back(l);
     auto off_of = [&](const std::string& n) { return m.off.find(n) != m.off.end() ? m.off.find(n)->second : 0; };
     auto prefetch = [&](size_t li) {
@@ -1711,35 +1738,56 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         dump3("ffn_inp", (int) l, s.x);
         if (btl) cudaEventRecord(ev[3]);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "ffn_norm.weight")), s.h, N, m.eps);
-        const bool tiered = !tl.empty() && (int64_t) l >= m.hot_ffn;
-        const int sl = tiered ? (int) ((size_t) (l - m.hot_ffn) % (size_t) m.kSlots) : 0;
-        if (tiered) {
-            CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
-            prefetch((size_t) (l - m.hot_ffn) + m.kSlots - 1);
-        }
-        auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
-            if (!tiered) {
-                if (quantized) gemv_rows_q(w, y);
-                else gemv_rows(w, x, y);
-                return;
+#ifdef STRATA_MUSE_CPU_FFN
+        if (cpu && l >= m.hot_ffn) {
+            const auto& gate = m.W(L(l, "ffn_gate.weight"));
+            const auto& up = m.W(L(l, "ffn_up.weight"));
+            const auto& down = m.W(L(l, "ffn_down.weight"));
+            if (gate.type != T_Q4_K || up.type != T_Q4_K || down.type != T_Q4_K ||
+                !gate.h || !up.h || !down.h || N % 256 || FF % 256) {
+                std::fprintf(stderr, "MUSE_CPU_FFN requires block-aligned Q4_K weights\n");
+                std::exit(1);
             }
-            const std::string n = L(l, name);
-            Tensor r = w;
-            r.d = m.sbuf[sl] + off_of(n);
-            if (quantized) gemv_rows_q(r, y);
-            else gemv_rows(r, x, y);
-        };
-        Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
-        const bool pair_q = can_gemv_q(wfg) && can_gemv_q(wfu);
-        if (pair_q) k_quant_x<<<N / 32, 32>>>(s.h, g_xq, g_dxq, N);
-        gv("ffn_gate.weight", wfg, s.h, s.fg, pair_q);
-        gv("ffn_up.weight", wfu, s.h, s.fu, pair_q);
-        k_swiglu<<<(FF + B - 1) / B, B>>>(s.fg, s.fu, s.fh, FF);
-        gv("ffn_down.weight", m.W(L(l, "ffn_down.weight")), s.fh, s.y, false);
-        if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
+            std::vector<float> x(N), y(N);
+            CK(cudaMemcpy(x.data(), s.h, N*sizeof(float), cudaMemcpyDeviceToHost));
+            muse_cpu_ffn(gate.h, up.h, down.h, x.data(), y.data(), N, FF);
+            CK(cudaMemcpy(s.y, y.data(), N*sizeof(float), cudaMemcpyHostToDevice));
+        } else
+#endif
+        {
+            const bool tiered = !tl.empty() && (int64_t) l >= m.hot_ffn;
+            const int sl = tiered ? (int) ((size_t) (l - m.hot_ffn) % (size_t) m.kSlots) : 0;
+            if (tiered) {
+                CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
+                prefetch((size_t) (l - m.hot_ffn) + m.kSlots - 1);
+            }
+            auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
+                if (!tiered) {
+                    if (quantized) gemv_rows_q(w, y);
+                    else gemv_rows(w, x, y);
+                    return;
+                }
+                const std::string n = L(l, name);
+                Tensor r = w;
+                r.d = m.sbuf[sl] + off_of(n);
+                if (quantized) gemv_rows_q(r, y);
+                else gemv_rows(r, x, y);
+            };
+            Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
+            const bool pair_q = can_gemv_q(wfg) && can_gemv_q(wfu);
+            if (pair_q) k_quant_x<<<N / 32, 32>>>(s.h, g_xq, g_dxq, N);
+            gv("ffn_gate.weight", wfg, s.h, s.fg, pair_q);
+            gv("ffn_up.weight", wfu, s.h, s.fu, pair_q);
+            k_swiglu<<<(FF + B - 1) / B, B>>>(s.fg, s.fu, s.fh, FF);
+            gv("ffn_down.weight", m.W(L(l, "ffn_down.weight")), s.fh, s.y, false);
+            if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
+        }
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("l_out", (int) l, s.x);
+#if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
+        if (g_dflash) g_dflash->tap((int) l, s.x, s.pos, 1);
+#endif
         if (btl) cudaEventRecord(ev[4]);
         CK(cudaGetLastError());
     }
@@ -1907,6 +1955,9 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_ffw_norm.weight")), s.yb, N, m.post_eps);
         k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
         if (l + 1 == m.n_layers) bt.mark(2);
+#if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
+        if (g_dflash) g_dflash->tap((int) l, s.xb, pos0, n);
+#endif
         CK(cudaGetLastError());
     }
     bt.mark(3);
