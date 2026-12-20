@@ -262,3 +262,14 @@ Metal, second GPU, alternate model, long soak, or 131,072-token inference.
 Synthetic host tests include ring boundaries through position 131,072.
 The active GPU tests here went to 2,341 prompt positions. Historical
 runs at other context sizes are outside this comparison.
+
+## Service verification
+
+After the 109 comparison requests, the [11 startup checks](smoke.jsonl)
+used a fresh authenticated service on loopback with 7b5740dfd and profile
+`idp-38-12`. Run 17 exercised READY, red, recall, blue, tool, code, prose,
+turn1, turn2, code+ and prose+ in that order. All passed. The sampled
+requests reported 31/32 and 26/53 accepted. Anonymous model discovery
+returned 401. Authenticated discovery showed text and image input with
+131,072 positions. Minimum free whole-card memory was 584 MiB and peak
+junction was 96°C. These checks are separate from the timing summary.
