@@ -352,3 +352,11 @@ These checks cover allocation, request limits and short inference only.
 A separate 256-row CLI run reached 61,440 prompt tokens before it was
 stopped. Full-window throughput, retrieval and sustained temperatures
 remain untested on this profile.
+
+### Interleaved 128K Q8 profiles on RX 6900 XT
+
+See the [fork measurements and replay steps](bench-results/muse-rdna2-128k/README.md)
+for plain streaming, CPU variants, paired prefix checkpoints, sampled
+DFlash and HIP graphs. The 38-hot DFlash profile requires the matching
+assistant. Its split is different from the 46-hot plain profile. Check
+free memory and cooling before using either.
