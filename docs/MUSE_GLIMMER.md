@@ -192,3 +192,41 @@ DFlash algorithm references include LeoStehlik/skeptikal-strata tag
 See [Gufo's MIT notice](../engine/src/museglimmer/LICENSE.gufo).
 The HIP code uses Strata's own projections and GGUF reader. No model files
 or external worker binaries are included.
+
+### RX 6900 XT results (2026-12-19)
+
+One RX 6900 XT, Ryzen 5900X, Linux 7.3.9-1-cachyos, TheRock gfx103X.
+Meta's official Muse Glimmer 1.5 30B Q4_K GGUF and its DFlash assistant
+at revision `916bf4e6737f6e99751310a7d4c569f21da516aa`.
+Single runs with mapped input embeddings, HIP Q4 integer dots, Q8 KV,
+8,192 context, 256-row chunks, 20 prompt tokens and 64 greedy output
+tokens per case. Times exclude loading. The absolute speed depends on
+the prompt and the desktop's VRAM use.
+
+| Decode path | Code tok/s | Prose tok/s |
+| --- | ---: | ---: |
+| 52 hot FFNs | 22.72 | 22.70 |
+| 41 hot, stream 11 | 9.24 | 9.24 |
+| 41 hot, 11 CPU, 12 threads | 10.93 | 10.98 |
+| 41 hot, four DFlash proposals | 26.47 | 23.39 |
+
+The last row accepted 47/61 code and 45/72 prose proposals. All four
+paths matched CPU llama.cpp `cd2112da8` on both samples. On different
+128-token chat samples, DFlash matched the target but went from 22.32 to
+22.18 tok/s for code and from 22.34 to 24.98 for prose. Test your own
+prompts before choosing speculation. For a greedy regression, run
+`python3 engine/tests/muse_hip_greedy.py BIN MODEL DRAFT PROMPT_IDS --boundary`.
+
+The Q8 path also matched eight reference tokens after each of 2,047,
+2,048, 2,049 and 2,304 prompt tokens plus a 72-token tool reply. Q4 KV
+changed the 11th token of the short code sample. A 131,072-position Q8
+cache loaded, but the full-length run stopped early to start serving.
+No CUDA or wave64 measurements are claimed.
+
+`MUSE_PROGRESS=1` reports CLI progress every 4,096 prompt tokens.
+`MUSE_PREFILL_DUTY=70` pauses between prompt chunks to target 70% active
+time during extended prefill, in the CLI and server. The default is 100.
+Pacing cannot guarantee a temperature limit. Monitor the GPU. The CLI
+rate includes the pauses. With 75% pacing, 32,752 prompt tokens and 16
+decode tokens, Q8 KV, 52 hot FFNs and 128-row batches, this machine
+measured 135.27 prompt and 13.84 decode tok/s.

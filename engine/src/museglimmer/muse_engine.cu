@@ -67,6 +67,9 @@ private:
                 q_.push_back(line);
             }
             cv_.notify_one();
+            // The peer may wait for our exit with its end of stdin still open.
+            // A detached reader blocked in getline can deadlock stdio teardown.
+            if (line == "QUIT") return;
         }
         eof_ = true;
         cv_.notify_all();
@@ -409,6 +412,14 @@ struct Verify {
 #endif
 
 int serve(const Model& m, const State& state0, int chunk) {
+    // Optional pacing for thermally constrained machines. Include cooling time
+    // in reported prefill rates. Do not touch system clocks or fan controls.
+    const char* duty_env = std::getenv("MUSE_PREFILL_DUTY");
+    const int duty = duty_env ? std::atoi(duty_env) : 100;
+    if (duty < 1 || duty > 100) {
+        std::fprintf(stderr, "MUSE_PREFILL_DUTY must be 1..100 percent\n");
+        return 2;
+    }
     State s = state0;
     std::printf("READY %d stop\n", s.ctx);
     std::fflush(stdout);
@@ -497,7 +508,10 @@ int serve(const Model& m, const State& state0, int chunk) {
         while (done < r.ids.size()) {
             if (control()) { finish = "cancel"; break; }
             const std::size_t end = std::min(r.ids.size(), done + (std::size_t) chunk);
+            const auto chunk_start = std::chrono::steady_clock::now();
             forward_batch(m, s, r.ids.data() + done, (int) (end - done), end == r.ids.size());
+            if (duty < 100 && end < r.ids.size())
+                std::this_thread::sleep_for((std::chrono::steady_clock::now() - chunk_start) * (100 - duty) / duty);
             for (; done < end; ++done) cached.push_back(r.ids[done]);
             const double elapsed_ms = ms_since(t_prompt);
             std::printf("PP %zu %zu %.0f %.1f\n", done, r.ids.size(), elapsed_ms,
@@ -789,13 +803,26 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-muse: prompt and generation exceed context or invalid length\n");
         return 2;
     }
+    // Optional pacing for thermally constrained machines. Include cooling time
+    // in reported prefill rates. Do not touch system clocks or fan controls.
+    const char* duty_env = std::getenv("MUSE_PREFILL_DUTY");
+    const int duty = duty_env ? std::atoi(duty_env) : 100;
+    if (duty < 1 || duty > 100) {
+        std::fprintf(stderr, "MUSE_PREFILL_DUTY must be 1..100 percent\n");
+        return 2;
+    }
     const auto t_pp = std::chrono::steady_clock::now();
     {
         std::size_t i = 0;
         while (i < ids.size() && s.pos < s.ctx) {
             const std::size_t n = std::min(ids.size() - i, std::min((std::size_t) chunk, (std::size_t) (s.ctx - s.pos)));
+            const auto start = std::chrono::steady_clock::now();
             forward_batch(m, s, ids.data() + i, (int) n, i + n == ids.size());
+            if (duty < 100 && i + n < ids.size())
+                std::this_thread::sleep_for((std::chrono::steady_clock::now() - start) * (100 - duty) / duty);
             i += n;
+            if (std::getenv("MUSE_PROGRESS") && (i == ids.size() || i / 4096 != (i - n) / 4096))
+                std::fprintf(stderr, "strata-muse: prompt %zu/%zu in %.1f s\n", i, ids.size(), ms_since(t_pp) / 1000.);
         }
     }
     CK(cudaDeviceSynchronize());
