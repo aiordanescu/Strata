@@ -598,13 +598,17 @@ int serve(const Model& m, const State& state0, int chunk) {
             }
         }
         const double total_ms = ms_since(t_prompt);
+        int accepted = 0, proposed = 0;
 #ifdef STRATA_MUSE_DFLASH
-        if (sampled_dflash)
+        if (sampled_dflash) {
+            accepted = verify.accepted;
+            proposed = verify.proposed;
             std::fprintf(stderr, "strata-muse: dflash proposed=%d accepted=%d reuse=%zu\n",
-                         verify.proposed, verify.accepted, reuse);
+                         proposed, accepted, reuse);
+        }
 #endif
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 %zu\n", produced, (int) r.ids.size(), prompt_ms,
-                    total_ms - prompt_ms, finish, report_reuse ? reuse : size_t{0});
+        std::printf("DONE %lld %d %.1f %.1f %s %d %d %zu\n", produced, (int) r.ids.size(), prompt_ms,
+                    total_ms - prompt_ms, finish, accepted, proposed, report_reuse ? reuse : size_t{0});
         std::fflush(stdout);
         // the cache holds what was fed; a non-finite row leaves nothing a later turn may trust
         if (ring) oldest_swa = std::max(oldest_swa, s.pos - ring);
