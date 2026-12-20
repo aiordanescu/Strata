@@ -181,10 +181,18 @@ The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
   assistant by reducing `--tier-hot`. Keep the same flags for a paired plain run.
   The assistant processes a whole block even when only a few proposals are used.
   The target checks them in one causal batch and commits the matching prefix.
-  It rolls back rejected positions without copying KV. Serve mode rebuilds
-  each prompt with DFlash and uses speculation only at zero temperature.
-  The CLI reports proposed and accepted counts. A nonzero count alone does
-  not show a speed gain. Compare generated IDs and wall time too.
+  It rolls back rejected positions without copying KV. By default, serve mode
+  rebuilds each prompt with DFlash and speculates only at zero temperature.
+* Set `MUSE_DFLASH_SAMPLE=1` with `--serve --dflash FILE` to verify greedy
+  proposals at any temperature. The target draws each token with the usual
+  seed, filters and reply penalties. The first mismatch becomes the next
+  token. Later proposals consume no draws. This preserves sampling for the
+  same logits, though batched arithmetic can change logits. Prefix reuse
+  requires valid target and assistant windows. Evicted history forces a
+  fresh prefill. Host checkpoints are disabled with the assistant.
+  Serve mode logs proposed, accepted and reused counts to stderr with this
+  flag. Compare IDs and wall time at matched settings. Low acceptance can
+  make speculation slower. The CLI remains greedy.
 
 DFlash algorithm references include LeoStehlik/skeptikal-strata tag
 `skeptikal-techie-v0.2.34-glimmer-1.5-gfx1151` and Francesco Moca's

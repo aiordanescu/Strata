@@ -5,7 +5,7 @@
 // for how the forward was checked against llama.cpp.
 #include "strata/museglimmer/engine.hpp"
 
-#include "strata/qwen35/sampling.hpp"
+#include "muse_sampling.hpp"
 
 #ifdef __HIPCC__
 #define STRATA_MUSE_DFLASH
@@ -26,8 +26,6 @@
 
 namespace strata::museglimmer {
 namespace {
-
-using strata::qwen35::Sampling;
 
 /// Read stdin on its own thread so STOP can interrupt a prefill or a decode.
 class Lines {
@@ -274,38 +272,6 @@ int export_tokenizer(const std::string& path, const std::string& dir) {
     return 0;
 }
 
-/// The qwen35 engine's sampler (src/qwen35/q36_engine.cu, sample()): penalties, greedy at temperature 0, else
-/// top-k / min-p / top-p over the first 64 candidates, drawn with the request's seed.
-int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
-    strata::qwen35::apply_penalties(lg, s, hist);
-    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    idx.resize((size_t) kk);
-    std::vector<double> p(idx.size());
-    const double mx = lg[(size_t) idx[0]];
-    double sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
-    size_t keep = idx.size();
-    double cum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
-        cum += p[i] / sum;
-        if (cum >= s.top_p) { keep = i + 1; break; }
-    }
-    keep = std::max<size_t>(1, keep);
-    double tot = 0;
-    for (size_t i = 0; i < keep; ++i) tot += p[i];
-    std::uniform_real_distribution<double> u(0.0, tot);
-    double r = u(rng);
-    for (size_t i = 0; i < keep; ++i) {
-        if ((r -= p[i]) <= 0) return idx[i];
-    }
-    return idx[keep - 1];
-}
-
 struct Request {
     int max_new = 1;
     Sampling smp;
@@ -396,7 +362,7 @@ bool read_images(Request& r, int width, std::vector<float>& rows) {
 // forward_batch leaves the residuals for all rows in xb. Rejecting a suffix
 // rewinds both rings logically. Their extra rows protect the accepted window.
 struct Verify {
-    int limit, proposed = 0, accepted = 0;
+    int limit, proposed = 0, accepted = 0, written = 0, pending = -1;
     float* rows = nullptr;
     std::vector<float> scores;
 
@@ -407,7 +373,8 @@ struct Verify {
     }
 
     std::vector<int> step(const Model& m, State& s, int anchor, int remaining,
-                          const Sampling* sampling = nullptr, const std::vector<int32_t>* history = nullptr) {
+                          std::mt19937_64& rng, const Sampling& sampling = {},
+                          const std::vector<int32_t>& history = {}, int eos = -1) {
         const int pos = s.pos;
         auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1));
         proposed += (int)ids.size();
@@ -419,20 +386,11 @@ struct Verify {
         k_scale<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.logit_scale);
         if (m.softcap > 0.f) k_softcap<<<(n*vocab+255)/256, 256>>>(rows, n*vocab, m.softcap);
         CK(cudaMemcpy(scores.data(), rows, (size_t)n*vocab*sizeof(float), cudaMemcpyDeviceToHost));
-        std::vector<int32_t> hist;
-        if (history) hist = *history;
-        int keep = 1;
-        for (; keep < n; ++keep) {
-            auto begin = scores.begin() + (size_t)(keep - 1)*vocab;
-            for (auto it = begin; it != begin + vocab; ++it)
-                if (!std::isfinite(*it)) DFlash::fail("nonfinite target logit");
-            if (sampling) {
-                if (keep > 1) hist.push_back(ids[keep - 1]);
-                std::vector<float> adjusted(begin, begin + vocab);
-                strata::qwen35::apply_penalties(adjusted, *sampling, hist);
-                if (ids[keep] != std::max_element(adjusted.begin(), adjusted.end()) - adjusted.begin()) break;
-            } else if (ids[keep] != std::max_element(begin, begin + vocab) - begin) break;
-        }
+        const auto result = verify_prefix(ids, scores.data(), vocab, sampling, history, rng, eos);
+        const int keep = result.keep;
+        pending = result.pending;
+        written = pos + n;
+        g_dflash->span.end = pos + keep;
         CK(cudaMemcpy(s.logits, rows + (size_t)(keep-1)*vocab, vocab*sizeof(float), cudaMemcpyDeviceToDevice));
         s.pos = pos + keep;
         accepted += keep - 1;
@@ -451,6 +409,11 @@ int serve(const Model& m, const State& state0, int chunk) {
         std::fprintf(stderr, "MUSE_PREFILL_DUTY must be 1..100 percent\n");
         return 2;
     }
+#ifdef STRATA_MUSE_DFLASH
+    bool sampled_dflash = false;
+    if (const char* flag = std::getenv("MUSE_DFLASH_SAMPLE"))
+        sampled_dflash = g_dflash && std::strcmp(flag, "1") == 0;
+#endif
     State s = state0;
     std::printf("READY %d stop\n", s.ctx);
     std::fflush(stdout);
@@ -535,8 +498,9 @@ int serve(const Model& m, const State& state0, int chunk) {
         else if (!prefix::available(reuse, oldest_swa, m.swa)) reuse = 0;
 #ifdef STRATA_MUSE_DFLASH
         if (g_dflash) {
-            g_dflash->reset();
-            reuse = 0;
+            report_reuse |= sampled_dflash;
+            reuse = g_dflash->span.rewind(sampled_dflash ? (int)reuse : 0, (int)r.ids.size(),
+                                          df::Window, df::Ring);
             verify.accepted = verify.proposed = 0;
         }
 #endif
@@ -591,13 +555,18 @@ int serve(const Model& m, const State& state0, int chunk) {
             std::fflush(stdout);
         }
         if (std::strcmp(finish, "cancel") != 0 && !quit) {
+            int pending = -1;
             while (produced < r.max_new) {
                 if (control()) { finish = "cancel"; break; }
-                CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
-                for (float v : lg)
-                    if (!std::isfinite(v)) { finish = "nonfinite"; break; }
-                if (std::strcmp(finish, "nonfinite") == 0) break;
-                const int64_t id = sample(lg, r.smp, hist, rng);
+                int id = pending;
+                pending = -1;
+                if (id < 0) {
+                    CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
+                    for (float v : lg)
+                        if (!std::isfinite(v)) { finish = "nonfinite"; break; }
+                    if (std::strcmp(finish, "nonfinite") == 0) break;
+                    id = sample(lg, r.smp, hist, rng);
+                }
                 if (produced == 0) prompt_ms = ms_since(t_prompt);
                 std::printf("T %d\n", (int) id);
                 std::fflush(stdout);
@@ -605,8 +574,11 @@ int serve(const Model& m, const State& state0, int chunk) {
                 hist.push_back((int32_t) id);
                 if (id == m.eos && !r.ignore_eos) { finish = "stop"; break; }
 #ifdef STRATA_MUSE_DFLASH
-                if (g_dflash && r.smp.temperature <= 0.f) {
-                    const auto block = verify.step(m, s, (int)id, (int)(r.max_new-produced+1), &r.smp, &hist);
+                if (g_dflash && (r.smp.temperature <= 0.f || sampled_dflash)) {
+                    const auto block = verify.step(m, s, id, (int)(r.max_new-produced+1), rng, r.smp, hist,
+                                                   r.ignore_eos ? -1 : (int)m.eos);
+                    pending = verify.pending;
+                    if (ring) oldest_swa = std::max(oldest_swa, verify.written - ring);
                     cached.push_back((int32_t)id);
                     for (size_t j = 1; j < block.size(); ++j) {
                         const int t = block[j];
@@ -626,6 +598,11 @@ int serve(const Model& m, const State& state0, int chunk) {
             }
         }
         const double total_ms = ms_since(t_prompt);
+#ifdef STRATA_MUSE_DFLASH
+        if (sampled_dflash)
+            std::fprintf(stderr, "strata-muse: dflash proposed=%d accepted=%d reuse=%zu\n",
+                         verify.proposed, verify.accepted, reuse);
+#endif
         std::printf("DONE %lld %d %.1f %.1f %s 0 0 %zu\n", produced, (int) r.ids.size(), prompt_ms,
                     total_ms - prompt_ms, finish, report_reuse ? reuse : size_t{0});
         std::fflush(stdout);
@@ -907,6 +884,9 @@ int run(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
     std::printf("prefilled %zu tokens, %.2f t/s\n", ids.size(), 1000.0 * ids.size() / std::max(0.001, ms_since(t_pp)));
     std::vector<int> gen;
+#ifdef STRATA_MUSE_DFLASH
+    std::mt19937_64 greedy_rng;
+#endif
     const auto t_dec = std::chrono::steady_clock::now();
     for (int g = 0; g < n_gen && s.pos < s.ctx; ++g) {
         CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
@@ -917,7 +897,7 @@ int run(int argc, char** argv) {
         const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
 #ifdef STRATA_MUSE_DFLASH
         if (g_dflash) {
-            const auto block = verify.step(m, s, best, n_gen - g);
+            const auto block = verify.step(m, s, best, n_gen - g, greedy_rng);
             gen.insert(gen.end(), block.begin(), block.end());
             g += (int)block.size() - 1;
             continue;

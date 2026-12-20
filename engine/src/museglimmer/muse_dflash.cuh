@@ -135,7 +135,8 @@ struct DFlash {
     float *context, *partial, *x, *h, *y, *dyn, *q, *k, *v, *att, *gate, *up, *ff, *logits, *condition;
     __half *kc[df::Layers], *vc[df::Layers];
     df::Candidate *parts, *top;
-    int capacity, end = 0;
+    int capacity;
+    strata::museglimmer::DraftSpan span;
     size_t bytes = 0;
 
     template<class T> T* alloc(size_t n) {
@@ -267,8 +268,6 @@ struct DFlash {
                      bytes / 1048576., Block);
     }
 
-    void reset() { end = 0; }
-
     void append(int l, const float* input, int pos, int n) {
         using namespace df;
         project(L(l, "attn_k.weight"), input, k, n);
@@ -283,7 +282,7 @@ struct DFlash {
         // GGUF names the *input* of the next layer. We see the current layer's output.
         if (layer < 1 || layer > 49 || (layer - 1) % 12) return;
         const int part = (layer - 1) / 12;
-        if (n < 1 || n > capacity || pos < 0 || pos > end || end - pos > Block)
+        if (n < 1 || n > capacity || pos < 0 || pos != span.end)
             fail("noncontiguous target positions or invalid batch");
         gemm_rows(fuse[part], residual, part ? partial : context, n);
         if (part) k_add<<<n * N / 256, 256>>>(context, partial, n * N);
@@ -295,7 +294,8 @@ struct DFlash {
             const int count = std::min<int>(Ring, n - row);
             for (int l = 0; l < Layers; ++l) append(l, context + row * N, pos + row, count);
         }
-        end = pos + n;
+        span.end = pos + n;
+        span.record(span.end);
         CK(cudaGetLastError());
     }
 
@@ -308,12 +308,13 @@ struct DFlash {
 
     std::vector<int> propose(int anchor, int pos, int requested) {
         using namespace df;
-        if (anchor < 0 || anchor >= Vocab || pos < 0 || pos > end || end - pos > Block)
+        if (anchor < 0 || anchor >= Vocab || pos < 0 || pos != span.end)
             fail("invalid anchor or rewind");
         const int count = std::min<int>(Block - 1, requested);
         if (count < 1) return {};
         // Rejected target suffix and old mask rows are overwritten in the ring.
         // Never shorten the mask block: attention inside the block is bidirectional.
+        span.record(pos + Block);  // mask writes extend beyond the verified positions
         embed(target, anchor, x);
         embed(target, 201818, x + N);
         repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
