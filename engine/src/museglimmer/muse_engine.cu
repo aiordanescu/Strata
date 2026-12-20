@@ -12,6 +12,7 @@
 #include <memory>
 #endif
 #include "muse_impl.cuh"
+#include "muse_prefix.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -460,6 +461,29 @@ int serve(const Model& m, const State& state0, int chunk) {
     // All windowed layers have the same ring size; full layers have none.
     const int ring = *std::max_element(s.ring.begin(), s.ring.end());
     int oldest_swa = 0;
+    const char* cache_env = std::getenv("MUSE_PREFIX_CACHE");
+    const bool prefix_cache = cache_env && std::strcmp(cache_env, "1") == 0;
+    std::vector<float> cached_rows;
+    prefix::Checkpoints checkpoints;
+    bool checkpoint = prefix_cache && ring && s.kv8;
+#ifdef STRATA_MUSE_DFLASH
+    // Draft taps have an independent ring. Only rewind both live rings
+    // together, never restore the target alone.
+    if (g_dflash) checkpoint = false;
+#endif
+    const size_t layer_bytes = (size_t)ring * kv8_stride((int)m.n_head_kv, (int)m.head_dim);
+    const size_t snapshot_bytes = 2 * layer_bytes * std::count(s.ring.begin(), s.ring.end(), ring);
+    if (snapshot_bytes > (128u << 20)) checkpoint = false;
+    auto transfer = [&](uint8_t* host, bool save) {
+        for (size_t l = 0; l < s.ring.size(); ++l) {
+            if (!s.ring[l]) continue;
+            for (void* device : {s.kc[l], s.vc[l]}) {
+                if (save) CK(cudaMemcpy(host, device, layer_bytes, cudaMemcpyDeviceToHost));
+                else CK(cudaMemcpy(device, host, layer_bytes, cudaMemcpyHostToDevice));
+                host += layer_bytes;
+            }
+        }
+    };
     std::string line;
     std::vector<float> lg((size_t) m.n_vocab);
     while (in->next(line)) {
@@ -498,15 +522,17 @@ int serve(const Model& m, const State& state0, int chunk) {
             std::fflush(stdout);
             continue;
         }
-        const float *pixels = rows.data();
+        const auto cache_start = std::chrono::steady_clock::now();
+        bool report_reuse = prefix_cache;
         std::size_t reuse = 0;
-        if (rows.empty() && r.cache_prompt)
-            while (reuse < cached.size() && reuse < r.ids.size() && cached[reuse] == r.ids[reuse]) ++reuse;
+        if ((rows.empty() || prefix_cache) && r.cache_prompt)
+            reuse = prefix::common(cached, r.ids, cached_rows, rows, (size_t)m.n_embd);
         if (reuse >= r.ids.size()) reuse = r.ids.size() - 1;   // the last prompt token must be fed to give the logits
         // A matching token prefix is insufficient after a rewind: the first
         // new query needs [reuse + 1 - swa, reuse). Rebuild if any of that
         // window has been evicted. A shorter turn cannot undo an eviction.
-        if (oldest_swa > 0 && (int64_t) reuse + 1 - m.swa < oldest_swa) reuse = 0;
+        if (checkpoint) reuse = checkpoints.rewind(reuse, oldest_swa, m.swa, transfer);
+        else if (!prefix::available(reuse, oldest_swa, m.swa)) reuse = 0;
 #ifdef STRATA_MUSE_DFLASH
         if (g_dflash) {
             g_dflash->reset();
@@ -517,8 +543,14 @@ int serve(const Model& m, const State& state0, int chunk) {
         if (reuse == 0) oldest_swa = 0;
         s.pos = (int) reuse;
         cached.resize(reuse);
-
-        const auto t_prompt = std::chrono::steady_clock::now();
+        checkpoints.truncate(reuse);
+        const float* pixels = rows.data();
+        if (!rows.empty()) pixels += prefix::skipped(r.ids, reuse, (size_t)m.n_embd);
+        if (report_reuse && reuse) {
+            std::printf("RESUME %zu\n", reuse);
+            std::fflush(stdout);
+        }
+        const auto t_prompt = prefix_cache ? cache_start : std::chrono::steady_clock::now();
         double prompt_ms = 0.0;
         const char* finish = "length";
         long long produced = 0;
@@ -547,6 +579,9 @@ int serve(const Model& m, const State& state0, int chunk) {
             const std::size_t end = std::min(r.ids.size(), done + (std::size_t) chunk);
             const auto chunk_start = std::chrono::steady_clock::now();
             forward_batch(m, s, r.ids.data() + done, (int) (end - done), end == r.ids.size(), rows.empty() ? nullptr : &pixels);
+            if (checkpoint && r.cache_prompt && r.ids.size() + r.max_new > (size_t)ring)
+                checkpoints.capture(end, std::max(oldest_swa, s.pos - ring), ring, chunk,
+                                    end == r.ids.size(), snapshot_bytes, transfer);
             if (duty < 100 && end < r.ids.size())
                 std::this_thread::sleep_for((std::chrono::steady_clock::now() - chunk_start) * (100 - duty) / duty);
             for (; done < end; ++done) cached.push_back(r.ids[done]);
@@ -591,12 +626,19 @@ int serve(const Model& m, const State& state0, int chunk) {
             }
         }
         const double total_ms = ms_since(t_prompt);
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 0\n", produced, (int) r.ids.size(), prompt_ms,
-                    total_ms - prompt_ms, finish);
+        std::printf("DONE %lld %d %.1f %.1f %s 0 0 %zu\n", produced, (int) r.ids.size(), prompt_ms,
+                    total_ms - prompt_ms, finish, report_reuse ? reuse : size_t{0});
         std::fflush(stdout);
         // the cache holds what was fed; a non-finite row leaves nothing a later turn may trust
         if (ring) oldest_swa = std::max(oldest_swa, s.pos - ring);
-        if (!rows.empty() || std::strcmp(finish, "nonfinite") == 0 || quit) cached.clear();
+        if ((!prefix_cache && !rows.empty()) || std::strcmp(finish, "nonfinite") == 0 || quit ||
+            (prefix_cache && (!r.cache_prompt || done != r.ids.size()))) {
+            cached.clear();
+            cached_rows.clear();
+            checkpoints.truncate(0);
+        } else if (prefix_cache) {
+            cached_rows = std::move(rows);
+        }
         if (quit) return 0;
     }
     return 0;
