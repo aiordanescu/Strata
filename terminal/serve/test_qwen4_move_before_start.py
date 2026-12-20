@@ -83,6 +83,15 @@ class MoveBeforeStart(unittest.TestCase):
         with self.assertRaises(SystemExit):                                                                  # no file to move
             K.move_before_start(None, cfg, run_move=lambda p, e: {"moved": True}, say=self.said.append)
 
+    def test_component_profile_still_moves_even_with_an_adapter(self):
+        cfg = saved_q4lite(self.folder)
+        cfg["qwen4_loop"] = "adapter.safetensors"
+        cfg["args"] += ["--loop-adapter", cfg["qwen4_loop"]]
+        self.assertTrue(K.needs_move_before_start(cfg))
+        cfg["exe"] = str(self.folder / "strata-q4-lite")
+        self.assertFalse(K.needs_move_before_start(cfg))
+        self.assertIs(K.move_before_start(self.path, cfg), cfg)
+
     def test_every_other_config_is_left_alone(self):
         def run_move(*_a):
             raise AssertionError("no move")

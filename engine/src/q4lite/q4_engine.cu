@@ -259,6 +259,8 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
     bool loop_bypass = false;            // set_loop_bypass: the stock single pass
     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
+    float* loop_hist = nullptr;          // Loop4-HC: l4_slots() - 1 rows of [max_tokens, hc*D] (the kept layers' outputs on passes 0 .. T-2)
+    bool loop_prompt = false;            // Loop4-HC Prompt-Split: this forward reads prompt rows
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
     int32_t ple_ctx[2];
@@ -280,6 +282,7 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     int32_t ple_ctx_save[2] = {0, 0};
     int spec_pos0 = 0, spec_n = 0;
     bool spec_open = false;
+    bool row_exact = false;            // forward_spec under a loop adapter (the drafter's host cycle): the window's rows take the single-token paths where they differ (f_hc_read)
     std::vector<int> spec_ids;
     // graph-based speculative windows (spec_launch): one verify graph and one commit graph per window size n = 2..64
     int* d_keep = nullptr;             // device: the accepted count of the last window
@@ -667,7 +670,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
+        for (int il = I.loop->core_start(); il < I.loop->core_end(); ++il)
+            if (model.layers[il].ple.present) { err = "loop: core layer " + std::to_string(il) + " has a PLE block, which the extra passes would apply again"; return false; }
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
+        if (I.loop->l4() && !dalloc(&I.loop_hist, static_cast<size_t>(I.loop->l4_slots() - 1) * M * HD, "loop history", err)) return false;
         I.graphs = false;   // the decode graphs know nothing of the extra passes
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
@@ -805,6 +811,7 @@ void Q4Engine::destroy() {
     if (I.loop) { I.loop->destroy(); I.loop.reset(); }
     if (I.loop_anchor) { cudaFree(I.loop_anchor); I.loop_anchor = nullptr; }
     if (I.loop_mprev) { cudaFree(I.loop_mprev); I.loop_mprev = nullptr; }
+    if (I.loop_hist) { cudaFree(I.loop_hist); I.loop_hist = nullptr; }
     gpu::grouped_free(I.moe.gw);
     gpu::dense_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
@@ -864,7 +871,14 @@ void Q4Engine::destroy() {
 }
 
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
+void Q4Engine::set_loop_prompt(bool on) { p_->loop_prompt = on; }
+bool Q4Engine::loop_l4() const { return p_ && p_->loop && p_->loop->l4(); }
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
+bool Q4Engine::loop_core(int& lo, int& hi, int& passes) const {
+    if (!p_ || !p_->loop) return false;
+    lo = p_->loop->core_start(); hi = p_->loop->core_end(); passes = p_->loop->passes();
+    return true;
+}
 
 void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 
@@ -1217,9 +1231,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 gpu::hc_read_fused_fn_q8(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
             else
                 gpu::hc_read_fused_fn_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
-            gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
-            gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
+        } else if (!no_fuse && (N == 1 || I.row_exact) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+            (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, 1)) {
+            // file-form S8_K, no packed copy (a pack that does not fit the card).  Its arithmetic is not the unfused path's, so a verify window of the drafter under a
+            // loop adapter (row_exact) runs it row by row: the drafted tokens stay the plain greedy ones
+            for (int r = 0; r < N; ++r)
+                gpu::hc_read_fused_f(I.h + static_cast<size_t>(r) * HD, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn + static_cast<size_t>(r) * HD,
+                                     I.rot + static_cast<size_t>(r) * HD, I.t + static_cast<size_t>(r) * c.hc_rank, I.raw + static_cast<size_t>(r) * c.hc, I.x + static_cast<size_t>(r) * D, st);
         } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
@@ -1390,7 +1408,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
                 L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, st);
             }
-            if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);
+            if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, c.n_layers * c.n_exp, m_->d_usage, st);
             gpu::MonoMoeSharedDesc shd{e.sh_gate.p, e.sh_gate.code, e.sh_up.p, e.sh_up.code, e.sh_down.p, e.sh_down.code};
             if (gpu::moe_monomoe_swapab(m_->d_sec4, m_->d_experts, il, c.n_exp, m_->d_slab_ptrs, shd,
                                         I.ridx, I.rw, I.sg, I.xr, N, c.top_k, D, c.I_moe,
@@ -1481,7 +1499,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             else if (!gpu::gemv_f32_r9700(e.gate, c.n_exp, D, I.x, N, I.rlog, st)) L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
-        if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
+        if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, c.n_layers * c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
         if (gpu::rdna23_check_device(opt.device).active) {
@@ -2612,6 +2630,44 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
             gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
         }
+    } else if (I.loop->l4()) {
+        // Loop4-HC v3.0 (q4_loop.hpp): pass 0, then T - 1 extra core passes, each entered by the depth-attention entry over the anchor and every earlier
+        // pass's core exit, with the mixers after layers 15/19/23/27 over that layer's earlier passes; the coda reads the last exit.  Prompt-Split prompt
+        // rows (I.loop_prompt): the extra passes run from the anchor with no bridges (their state slots advance as the reference's do), the coda reads pass 0's exit.
+        LoopAdapter& LA = *I.loop;
+        const size_t hb = static_cast<size_t>(N) * HD * sizeof(float), row = static_cast<size_t>(opt.max_tokens) * HD;
+        const int T = LA.passes(), exit_tap = LA.n_taps() - 1;
+        const bool prompt = I.loop_prompt;
+        auto hist = [&](int tap, int pass) { return I.loop_hist + static_cast<size_t>(LA.l4_slot(tap, pass) - 1) * row; };
+        for (int il = 0; il < LA.core_end(); ++il) {
+            if (!run_layer(il)) return false;
+            if (il == LA.core_start() - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            const int tap = LA.l4_tap(il);
+            if (tap >= 0 && (!prompt || tap == exit_tap)) cudaMemcpyAsync(hist(tap, 0), I.h, hb, cudaMemcpyDeviceToDevice, s);
+        }
+        const float* prev[8] = {};
+        for (int p = 1; p < T; ++p) {
+            I.mix->set_pass(p);
+            if (prompt) cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+            else {
+                for (int k = 0; k < p; ++k) prev[k] = hist(exit_tap, k);
+                LA.entry4(p, I.loop_anchor, prev, I.h, N, s);
+            }
+            for (int il = LA.core_start(); il < LA.core_end(); ++il) {
+                if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+                const int tap = LA.l4_tap(il);
+                if (tap < 0 || prompt) continue;
+                if (LA.l4_has_mixer(il)) {
+                    for (int k = 0; k < p; ++k) prev[k] = hist(tap, k);
+                    LA.mixer4(il, p, I.h, prev, N, s);
+                }
+                if (p < T - 1) cudaMemcpyAsync(hist(tap, p), I.h, hb, cudaMemcpyDeviceToDevice, s);
+            }
+        }
+        I.mix->set_pass(0);
+        if (prompt) cudaMemcpyAsync(I.h, hist(exit_tap, 0), hb, cudaMemcpyDeviceToDevice, s);   // the coda reads pass 0's exit (m0)
+        for (int il = LA.core_end(); il < c.n_layers; ++il)
+            if (!run_layer(il)) return false;
     } else {
         // the owner's Loop (q4_loop.hpp): the stock pass over the prelude and the core, T - 1 extra core passes from the core's input state, then the coda
         LoopAdapter& LA = *I.loop;
@@ -2625,9 +2681,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         for (int p = 1; p < LA.passes(); ++p) {
             loop_pass = p;
             I.mix->set_pass(p);
-            cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+            if (LA.v3()) LA.entry3(p, I.loop_anchor, I.loop_mprev, I.h, N, s);   // v3 (alesha / Titus): the workspace entry from the anchor and the last core exit
+            else cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
             for (int il = LA.core_start(); il < LA.core_end(); ++il) {
-                LA.mixer(il, I.h, I.loop_mprev, N, s);
+                if (LA.v3()) LA.mixer3(il, p, I.h, I.loop_mprev, N, s);   // only on the layers that have a mixer
+                else LA.mixer(il, I.h, I.loop_mprev, N, s);
                 if (!run_layer(il)) { I.mix->set_pass(0); return false; }
             }
             cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
@@ -2995,7 +3053,9 @@ bool Q4Engine::forward_spec_logits(const int* ids, int N, std::vector<float>* lo
         I.spec_verify = true;
         g_win_gemv = true;
     }
+    I.row_exact = I.loop != nullptr;   // the drafter's host cycle under a loop adapter (the stock windows run their graphs)
     const bool ok = forward(ids, N, N, logits, err, argmax_out);
+    I.row_exact = false;
     I.spec_verify = false;
     g_win_gemv = saved_win_gemv;
     if (!ok) return false;

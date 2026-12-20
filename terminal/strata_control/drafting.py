@@ -1052,6 +1052,11 @@ def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
     return qwen4_cuda_arch_ok(be, archs)
 
 
+def _q4lite_exe(exe) -> bool:
+    """The fork's standalone engine uses the file vocabulary and a smaller draft window."""
+    return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("strata-q4-lite")
+
+
 def engine_reads_qwen4_dflash2(exe: str | os.PathLike[str] | None) -> bool:
     """Does the installed engine binary at `exe` report Qwen4 DFlash2 capability?
     - `strata` (every build; 0.2.34: the .strata tiers run on it too, no package holds `strata-q4-lite`): binary carries both `--draft-tap` and the 512-wide Qwen4 DF2P geometry loader (`512-wide GEMM tiles`).
@@ -1076,7 +1081,11 @@ def engine_reads_qwen4_dflash2(exe: str | os.PathLike[str] | None) -> bool:
         return _qwen4_df2_caps[key]
     try:
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            ok = data.find(_MARK_QWEN4_GEOM) >= 0 and data.find(_MARK_DRAFT_TAP) >= 0
+            if _q4lite_exe(path):
+                # The standalone start also checks the actual --features response before enabling it.
+                ok = data.find(b"features ") >= 0 and data.find(b"dflash2=1") >= 0
+            else:
+                ok = data.find(_MARK_QWEN4_GEOM) >= 0 and data.find(_MARK_DRAFT_TAP) >= 0
     except (OSError, ValueError):
         ok = False
     _qwen4_df2_caps[key] = ok
@@ -1153,7 +1162,7 @@ def qwen4_engine_reads_selq4(exe: str | os.PathLike[str] | None = None) -> bool:
     """Does the `strata` engine (`_MARK_SELQ4`) natively read Q4_0 selector codebooks?"""
     if not exe:
         return True
-    return engine_reads_selector_q4(exe)
+    return engine_reads_qwen4_dflash2(exe) if _q4lite_exe(exe) else engine_reads_selector_q4(exe)
 
 
 def qwen4_pack_path(data_dir: str | Path, engine: str | os.PathLike[str] | None = None) -> Path:
@@ -2528,12 +2537,15 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)
         if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
-            form = engine_form(engine)
+            standalone = _q4lite_exe(engine)
+            form = FORM_FILE if standalone else engine_form(engine)
             vocab = vocab_path(args, data)
             if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
                 vocab = None
             clean_args = strip_draft_flags(args)
-            blocked_q4 = blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
+            blocked_q4 = (request_count(clean_args, slots) > 1) if standalone else (
+                blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
+            )
             q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
             decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
@@ -2547,8 +2559,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
                 kept_conf = _flag_value(mine, "--draft-conf")
                 held = slots_of(base, vram_mib)
-                conf_val = qwen4_conf_for(backend, archs, vram_mib, held)
-                win_val = qwen4_window_for(backend, archs, vram_mib, held)
+                conf_val = 0.5 if standalone else qwen4_conf_for(backend, archs, vram_mib, held)
+                win_val = 5 if standalone else qwen4_window_for(backend, archs, vram_mib, held)
                 flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{conf_val:g}"
                 flags[flags.index("--spec") + 1] = str(win_val)
                 if _flag_value(mine, "--spec") is None:

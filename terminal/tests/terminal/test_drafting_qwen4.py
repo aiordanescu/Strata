@@ -58,6 +58,64 @@ def _seed_qwen4_selq4_pack(data_dir: Path) -> Path:
 
 
 class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
+    def test_fork_q4lite_dflash2_and_mtp_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            pack_df2 = _seed_qwen4_selq4_pack(data_dir)
+            q4_exe = _write_fake_q4lite_exe(root, with_dflash2=True)
+
+            m_dir = data_dir / "models" / "qwen4-35b-a3b"
+            m_dir.mkdir(parents=True, exist_ok=True)
+            model_s = m_dir / "Qwen4-35B-A3B-Compact.strata"
+            ple_s = m_dir / "Qwen4-35B-A3B-PLE-Q4.gguf"
+            mtp_s = m_dir / "Qwen4-35B-A3B-MTP.strata"
+            for f in (model_s, ple_s, mtp_s):
+                f.write_bytes(b"stub")
+
+            cfg_strata = {
+                "exe": str(q4_exe), "fork_q4lite": True,
+                "arch": qwen4_family.ARCH,
+                "model_name": "qwen4-35b-a3b-compact",
+                "args": ["--model", str(model_s), "--ple-gguf", str(ple_s), "--max-ctx", "131072", "--kv", "int8"],
+                "qwen4_mtp": str(mtp_s),
+                "qwen4_mtp_mode": "auto",
+                "drafting": "dflash2",
+            }
+            with (
+                mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
+                mock.patch.object(qwen4_family, "card_vram_gib", return_value=24.0),
+                mock.patch.object(qwen4_family, "parallel_offered", return_value=True),
+            ):
+                argv_s = server.engine_args(cfg_strata, str(q4_exe), announce=False)
+            self.assertNotIn("--mtp", argv_s)
+            self.assertEqual(argv_s[argv_s.index("--draft") + 1], "dflash2")
+            self.assertEqual(argv_s[argv_s.index("--draft-model") + 1], str(pack_df2))
+            self.assertEqual(argv_s[argv_s.index("--draft-tap") + 1], "block-input")
+            self.assertEqual(argv_s[argv_s.index("--draft-fallback") + 1], "none")
+            self.assertEqual(argv_s[argv_s.index("--spec") + 1], "5")
+            self.assertEqual(argv_s[argv_s.index("--draft-conf") + 1], "0.5")
+            self.assertIn("--mtp-draft-vocab", argv_s)
+            self.assertNotIn("--parallel", argv_s)
+
+            # Explicit parallel > 1 on strata-q4-lite (AMD: the only backend that still has it, owner 2026-12-14) falls back cleanly to MTP
+            with (
+                mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
+                mock.patch.object(qwen4_family, "card_vram_gib", return_value=24.0),
+                mock.patch.object(qwen4_family, "parallel_offered", return_value=True),
+            ):
+                argv_s_par = server.engine_args({**cfg_strata, "parallel": 4, "backend": "hip"}, str(q4_exe), announce=False)
+            self.assertNotIn("--draft", argv_s_par)
+            self.assertIn("--mtp", argv_s_par)
+            self.assertEqual(argv_s_par[argv_s_par.index("--parallel") + 1], "4")
+
+            # Older strata-q4-lite lacking dflash2=1 falls back cleanly to MTP without sending unknown flags
+            q4_old = _write_fake_q4lite_exe(root / "old", with_dflash2=False)
+            with mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])):
+                argv_s_old = server.engine_args({**cfg_strata, "exe": str(q4_old)}, str(q4_old), announce=False)
+            self.assertNotIn("--draft", argv_s_old)
+            self.assertIn("--mtp", argv_s_old)
+
     def test_pins_and_filenames_are_distinct_from_flash_next(self) -> None:
         self.assertEqual(drafting.QWEN4_REPO, "RadixArk/Qwen4-35B-A3B-Dflash2")
         self.assertEqual(drafting.QWEN4_REVISION, "e2d573467f835d61d460885e34eb2b0fdd52f187")

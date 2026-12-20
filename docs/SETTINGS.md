@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (726)
+## Switches you can turn on (729)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -540,6 +540,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PRIMARY_DEVICE` | number | NVIDIA and AMD | [SECOND_GPU.md](SECOND_GPU.md) |
 | `STRATA_PROMPT_ATTN_IMMA` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PROMPT_ATTN_P2` | number | NVIDIA and AMD | - |
+| `STRATA_PROMPT_ATTN_RDNA2` | number | AMD | [RDNA2_GFX1030.md](RDNA2_GFX1030.md), [README.md](../README.md) |
 | `STRATA_PROMPT_ATTN_UNION` | number | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_PROMPT_DIRECT` | on / off | NVIDIA and AMD | [QUANTS.md](QUANTS.md) |
 | `STRATA_PW_WITH_BATCH` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [INTEL.md](INTEL.md) |
@@ -576,6 +577,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_HC_BF16_EXACT` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_HC_DPB` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_LAZY_MODULES` | text | NVIDIA and AMD | - |
+| `STRATA_Q4_LOOP_MTP_FILE` | on / off | NVIDIA and AMD | [LOOP4HC.md](LOOP4HC.md), [QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md) |
 | `STRATA_Q4_MOE_UNIFIED` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_MOE_UNIFIED_EXACT` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_MONOMOE` | on / off | NVIDIA and AMD | - |
@@ -601,6 +603,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_STAGE_PROF` | on / off | Intel Arc | - |
 | `STRATA_Q4_SUBLAYER_MEGA` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_SUBLAYER_MEGA_EXACT` | text | NVIDIA and AMD | - |
+| `STRATA_Q4_USAGE_BLEND` | number | NVIDIA and AMD | [LOOP4HC.md](LOOP4HC.md), [QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md) |
 | `STRATA_Q6_PLANAR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_Q8_GATHER_WIDE` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_INPLACE` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -743,7 +746,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (281)
+## Switches that go back to earlier behaviour (286)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -875,6 +878,7 @@ version made it the default.
 | `STRATA_KQP_B70` | on / off | Intel Arc | v0.2.34 | - |
 | `STRATA_KQP_CUDA` | text | NVIDIA and AMD | v0.2.34 | - |
 | `STRATA_KQP_PARALLEL` | text | NVIDIA and AMD | v0.2.34 | - |
+| `STRATA_KV_AUTO_RESIDENT` | on / off | AMD | - | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | v0.2.25 | - |
@@ -958,8 +962,11 @@ version made it the default.
 | `STRATA_Q4_D_S8F` | on / off | NVIDIA and AMD | v0.2.28 | - |
 | `STRATA_Q4_D_WIN` | on / off | NVIDIA and AMD | v0.2.28 | - |
 | `STRATA_Q4_ELASTIC_KEEP` | on / off | AMD | v0.2.28 | - |
+| `STRATA_Q4_ELASTIC_PIN_HOME` | on / off | NVIDIA and AMD | - | [LOOP4HC.md](LOOP4HC.md), [README.md](../README.md) |
 | `STRATA_Q4_GRAPH` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_HIP_NO_CHUNK` | on / off | AMD | v0.2.26 | - |
+| `STRATA_Q4_L4_FAST` | on / off | NVIDIA and AMD | - | [LOOP4HC.md](LOOP4HC.md), [README.md](../README.md) |
+| `STRATA_Q4_LOOP_MTP` | on / off | NVIDIA and AMD | - | [LOOP4HC.md](LOOP4HC.md), [QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md) |
 | `STRATA_Q4_MOE_1PASS` | number | Intel Arc | v0.2.28 | - |
 | `STRATA_Q4_NOFUSE` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_NO_CHUNK` | on / off | NVIDIA and AMD | v0.2.26 | - |
@@ -973,6 +980,7 @@ version made it the default.
 | `STRATA_Q4_PROMPT_XMX` | on / off | Intel Arc | v0.2.29 | - |
 | `STRATA_Q4_TC_MIN_N` | number | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_TRUNK_1PASS` | number | Intel Arc | v0.2.28 | - |
+| `STRATA_Q4_USAGE_READS` | on / off | NVIDIA and AMD | - | [LOOP4HC.md](LOOP4HC.md), [QWEN4_TITUS_LOOP.md](QWEN4_TITUS_LOOP.md), [README.md](../README.md) |
 | `STRATA_QFUSE_HC_LOCAL` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_QSA_EARLY_EXIT` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_QSA_FUSE_NR` | on / off | NVIDIA and AMD | v0.2.16 | - |

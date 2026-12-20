@@ -64262,6 +64262,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROMPT_ATTN_RDNA2",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 2994,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RDNA2_GFX1030.md:24",
+    "docs/RDNA2_GFX1030.md:26",
+    "docs/RDNA2_GFX1030.md:40",
+    "docs/RDNA2_GFX1030.md:54",
+    "docs/RDNA2_GFX1030.md:56",
+    "README.md:54"
+   ],
+   "first_commit": "6f97ef1a2b",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "6f97ef1a2b",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on gfx103x (RDNA2) with int8 KV: =1 runs the prompt attention kernel from Strata PR #3381 (Vop3p, via unixyo), generalized to 8 query heads per KV head; +2-3% prompt speed on an RX 6900 XT, not bit-exact, so off by default. docs/RDNA2_GFX1030.md (fork branch qwen4-titus-loop).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PROMPT_ATTN_UNION",
    "backends": [
     "sycl"
@@ -66992,6 +67032,44 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_ELASTIC_PIN_HOME",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 530,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:201",
+    "docs/LOOP4HC.md:333",
+    "docs/LOOP4HC.md:343",
+    "README.md:48"
+   ],
+   "first_commit": "968040ac1d",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "968040ac1d",
+   "last_date": "2026-12-08",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic: 1 pins at load the host copy of every expert the KV may take from the card (the full --max-ctx KV), as before 4d9a08470. Default: that part is pinned as the KV takes chunks, so RAM grows with the context (#8347).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_FORCE_CTX",
    "backends": [
     "sycl"
@@ -67441,6 +67519,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_L4_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_loop.cu",
+     "line": 407,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:283",
+    "docs/LOOP4HC.md:307",
+    "README.md:47"
+   ],
+   "first_commit": "0406f82b35",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "0406f82b35",
+   "last_date": "2026-12-08",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite with a Loop4-HC v3.0 adapter: =0 runs the bridges' old kernels (depth_attn_kernel at every row count, the low-rank B row-major), as before 3bb095118. Default: the 1..4-row path of loop4hc_bridge_fast.cuh and B transposed, the same output bits (tools/loop4hc/parity_test.cu compares them). docs/LOOP4HC.md (fork branch qwen4-titus-loop).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_LAZY_MODULES",
    "backends": [
     "cuda-hip"
@@ -67470,6 +67585,125 @@
    "status": "opt-in",
    "owner": "q4lite",
    "note": "strata-q4-lite CUDA: set to keep CUDA's lazy kernel-module loading; by default main() sets CUDA_MODULE_LOADING=EAGER (unless the user set it), which removes ~80 ms of first-use loading from the first prompt batches.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_LOOP_EXPERT_WEIGHT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 726,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 726,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_TITUS_LOOP.md:203"
+   ],
+   "first_commit": "e122817f16",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "e122817f16",
+   "last_date": "2026-12-08",
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite with a loop adapter: the factor the core layers' expert scores are multiplied by before the hottest experts are placed on the card (same as --loop-expert-weight; default T while a loop adapter is loaded, 1 = the file's order). For a server that filters flags.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_LOOP_MTP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 361,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:112",
+    "docs/QWEN4_TITUS_LOOP.md:127",
+    "docs/QWEN4_TITUS_LOOP.md:191",
+    "docs/QWEN4_TITUS_LOOP.md:201",
+    "docs/QWEN4_TITUS_LOOP.md:282"
+   ],
+   "first_commit": "d7d4c47301",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "d7d4c47301",
+   "last_date": "2026-12-08",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: 0/off drops the MTP drafter while a loop adapter runs (same as --loop-mtp off; the rule before the host verify cycle). Default: the drafter stays on under the loop.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_LOOP_MTP_FILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 365,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:46",
+    "docs/QWEN4_TITUS_LOOP.md:133",
+    "docs/QWEN4_TITUS_LOOP.md:188",
+    "docs/QWEN4_TITUS_LOOP.md:202",
+    "docs/QWEN4_TITUS_LOOP.md:348"
+   ],
+   "first_commit": "d7d4c47301",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "d7d4c47301",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: the MTP.strata file for a looped start whose --mtp did not arrive (a server that filters flags out of a looped start); read only with a loop adapter and no --mtp.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -69580,6 +69814,79 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_TEST_KV_FROM_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_kv_elastic.cu",
+     "line": 90,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:212"
+   ],
+   "first_commit": "968040ac1d",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "968040ac1d",
+   "last_date": "2026-12-08",
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic, tests: 1 makes the KV take every chunk from the expert prefix instead of free card memory, as on a full card (a unified-memory box never runs short of free memory).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TIER_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 1049,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:325",
+    "docs/LOOP4HC.md:421",
+    "docs/QWEN4_TITUS_LOOP.md:204",
+    "README.md:51"
+   ],
+   "first_commit": "31094bc4cf",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "31094bc4cf",
+   "last_date": "2026-12-09",
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic usage tracking: 1 prints one line per round to stderr (the tokens it covers, the share of the routed experts on the card, the same for the decode steps apart with the MiB of experts read from RAM per token, the swaps done / wanted and their time). docs/LOOP4HC.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_TIMING",
    "backends": [
     "cuda-hip"
@@ -69648,6 +69955,81 @@
    "status": "rollback",
    "owner": "L32-SYCL",
    "note": "Intel Arc (SYCL), Battlemage only: a 1-pass block-FP16 Xe2 XMX GEMM for the packed trunk matrices when a batch has N >= 16 rows (prompt reading). STRATA_Q4_TRUNK_1PASS=0 goes back to the per-token dp4a GEMV path (slower prefill, same results within the band).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_USAGE_BLEND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 871,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:367",
+    "docs/QWEN4_TITUS_LOOP.md:204"
+   ],
+   "first_commit": "31094bc4cf",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "31094bc4cf",
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic usage tracking: the horizon H in tokens of the long-term profile in an expert's value for the card (recent reads + the reads the profile expects over H tokens). Default 128; 0 = recent reads only. RX 6900 XT, Loop4-HC T=3, second run: 36.5 tok/s at 0, 37.3 at 32, 37.6 at 128, 37.9 at 512; after a profile from another workload 128 was the best. docs/LOOP4HC.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_USAGE_READS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_elastic.cu",
+     "line": 36,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOOP4HC.md:372",
+    "docs/LOOP4HC.md:380",
+    "docs/QWEN4_TITUS_LOOP.md:204",
+    "docs/QWEN4_TITUS_LOOP.md:447",
+    "README.md:51"
+   ],
+   "first_commit": "31094bc4cf",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "31094bc4cf",
+   "last_date": "2026-12-09",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite --elastic on a card that does not hold every expert: =0 makes the usage tracking count picks (one per row and routed expert), swap size class by size class without the tail of the card prefix the KV may take, and use the profile <pack>.bin, as before 31094bc4c. Default: the counts are slab reads (a pick of a batched call counts n_exp / n_pairs), the scores and the profile age by the same measure, a round's swaps are the best of all slab sizes, the profile is <pack>.reads.bin. Placement only, the same output. docs/LOOP4HC.md (fork branch qwen4-titus-loop, #8347).",
    "retire_after": "",
    "retired_in": ""
   },

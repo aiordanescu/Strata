@@ -10,7 +10,8 @@
 //
 // The KV pools of the attention layers (q4_kv_elastic.hpp) are VMM ranges too.  When the context grows they take 2 MiB chunks from the TAIL of the card's
 // expert prefix (the coldest experts on the card): the experts of those chunks are copied to the pinned arena first (device to host), their table entries
-// point at the arena, and the chunks are unmapped and mapped under the KV pools.  When the context ends the KV hands the chunks back and the hottest
+// point at the arena, and the chunks are unmapped and mapped under the KV pools.  That part of the arena (the home of the experts the KV may take) is pinned
+// when the KV takes them, not at load: a short context pins RAM only for the experts that did not fit the card (STRATA_Q4_ELASTIC_PIN_HOME=1: all at load).  When the context ends the KV hands the chunks back and the hottest
 // experts of the host copy return to the card.  Everything here runs between forward() calls on a quiet stream.
 #pragma once
 
@@ -51,8 +52,10 @@ struct ElasticOptions {
     bool quiet = false;
 };
 
-// counts the routed experts of one MoE layer: one atomic add per (token, pick) into cnt[il * n_exp + expert]
-void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t s);
+// counts the routed experts of one MoE layer into d_cnt (3 x n_total floats, n_total = n_layers * n_exp): [il * n_exp + expert] the usage the swaps and the profile go by (a pick of a
+// few-row call counts 1, a pick of a batched call n_exp / n_pairs: the slab reads it stands for), then the plain picks of the few-row calls and of the batched calls
+void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, int n_total, float* d_cnt, cudaStream_t s);
+bool elastic_usage_by_reads();   // STRATA_Q4_USAGE_READS (default on; 0: every pick counts 1 and the swaps go as before)
 
 class ElasticExperts : public ChunkPool, public ExpertStager, public ExpertTracker {
 public:
@@ -73,7 +76,8 @@ public:
     bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) override;
     bool has_ssd() const;
     bool tick(int n_tokens, cudaStream_t s, std::string& err) override;   // ExpertTracker
-    uint64_t pinned_bytes() const;            // pinned RAM the tier holds: the host copy of the experts plus the ring of the SSD tier
+    uint64_t pinned_bytes() const;            // pinned RAM the tier holds or may hold (its RAM budget): the host copy of the experts, their home while the KV holds their chunks, the ring of the SSD tier
+    uint64_t pinned_now_bytes() const;        // pinned RAM the tier holds now (the home is pinned as the KV takes chunks: pinned_bytes() at the longest context)
 
     // chunks that are free on the card right now (not mapped under experts or KV) cannot exist here: the tier maps everything it can; this says how many
     // chunks the KV can still take: mapped expert chunks (all of them can leave)
