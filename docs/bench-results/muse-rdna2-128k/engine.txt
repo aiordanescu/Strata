@@ -1,0 +1,58 @@
+[bc-45-12.engine.log]
+1497 MiB tiered in host memory in 1.2 s
+ready: q8 K / V at 131072 positions, 1.60 GiB free of 15.98 GiB
+[idp-38-12.engine.log]
+2994 MiB tiered in host memory in 1.4 s
+DFlash-2 loaded 1652.6 MiB VRAM, host-mapped selector, block 16
+ready: q8 K / V at 131072 positions, 1.40 GiB free of 15.98 GiB
+dflash proposed=58 accepted=25 reuse=0
+dflash proposed=49 accepted=27 reuse=144
+dflash proposed=32 accepted=31 reuse=144
+dflash proposed=53 accepted=26 reuse=144
+dflash proposed=32 accepted=31 reuse=144
+dflash proposed=53 accepted=26 reuse=144
+dflash proposed=39 accepted=30 reuse=33
+dflash proposed=36 accepted=30 reuse=346
+2994 MiB tiered in host memory in 1.4 s
+DFlash-2 loaded 1652.6 MiB VRAM, host-mapped selector, block 16
+ready: q8 K / V at 131072 positions, 1.40 GiB free of 15.98 GiB
+dflash proposed=72 accepted=56 reuse=0
+dflash proposed=24 accepted=18 reuse=225
+dflash proposed=84 accepted=58 reuse=139
+dflash proposed=64 accepted=60 reuse=30
+dflash proposed=178 accepted=115 reuse=36
+dflash proposed=140 accepted=85 reuse=144
+dflash proposed=135 accepted=126 reuse=144
+dflash proposed=152 accepted=85 reuse=144
+dflash proposed=32 accepted=31 reuse=144
+dflash proposed=53 accepted=26 reuse=144
+dflash proposed=39 accepted=30 reuse=33
+dflash proposed=36 accepted=30 reuse=346
+2994 MiB tiered in host memory in 1.4 s
+DFlash-2 loaded 1652.6 MiB VRAM, host-mapped selector, block 16
+ready: q8 K / V at 131072 positions, 1.40 GiB free of 15.98 GiB
+dflash proposed=6 accepted=5 reuse=0
+dflash proposed=6 accepted=5 reuse=2048
+dflash proposed=6 accepted=5 reuse=2048
+dflash proposed=72 accepted=56 reuse=138
+dflash proposed=24 accepted=18 reuse=225
+dflash proposed=84 accepted=58 reuse=139
+dflash proposed=64 accepted=60 reuse=30
+dflash proposed=178 accepted=115 reuse=36
+dflash proposed=140 accepted=85 reuse=144
+dflash proposed=135 accepted=126 reuse=144
+dflash proposed=152 accepted=85 reuse=144
+dflash proposed=39 accepted=30 reuse=33
+dflash proposed=36 accepted=30 reuse=346
+[igp-45-12.engine.log]
+1497 MiB tiered in host memory in 1.2 s
+ready: q8 K / V at 131072 positions, 1.60 GiB free of 15.98 GiB
+resident Q4 FFN graph captured
+[ip-38-12.engine.log]
+2994 MiB tiered in host memory in 1.4 s
+ready: q8 K / V at 131072 positions, 3.08 GiB free of 15.98 GiB
+[ip-46-12.engine.log]
+1283 MiB tiered in host memory in 1.2 s
+ready: q8 K / V at 131072 positions, 1.39 GiB free of 15.98 GiB
+1283 MiB tiered in host memory in 1.2 s
+ready: q8 K / V at 131072 positions, 1.39 GiB free of 15.98 GiB

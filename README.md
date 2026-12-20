@@ -23,18 +23,27 @@
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
-## This fork: what it adds
+## This fork
 
-This is [aiordanescu/Strata](https://github.com/aiordanescu/Strata), a fork of
-[Niko1221/Strata](https://github.com/Niko1221/Strata). Branch `qwen4-titus-loop` includes upstream v0.2.35
-(`1503ce9f3`) and the features below.
+[aiordanescu/Strata](https://github.com/aiordanescu/Strata/tree/main) combines two source builds on
+[upstream v0.2.35](https://github.com/Niko1221/Strata/commit/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2).
+
+- **Qwen4-35B-A3B** supports [Titus](docs/QWEN4_TITUS_LOOP.md) and [Loop4-HC](docs/LOOP4HC.md) adapters on the standalone engine.
+- **Muse Glimmer 1.5 30B** includes [RDNA2 HIP and still images](docs/MUSE_GLIMMER.md) and
+  [128K Q8 settings, DFlash checks and measurements](docs/bench-results/muse-rdna2-128k/README.md).
+  The 128K runs used short prompts. Full-window retrieval remains untested.
+
+Use `main` for both. The [Qwen branch](https://github.com/aiordanescu/Strata/tree/qwen4-titus-loop),
+[Muse HIP](https://github.com/aiordanescu/Strata/tree/muse-glimmer-rdna2),
+[vision](https://github.com/aiordanescu/Strata/tree/muse-glimmer-rdna2-vision) and
+[tuning](https://github.com/aiordanescu/Strata/tree/muse-rdna2-128k-tuning) branches remain available for existing links.
+GPU results refer to the revisions in each report. The combined tree has CPU and mock-server checks only.
+
+### Qwen4 standalone engine
 
 Build the standalone engine and use this fork's server for the loop adapters
 ([NVIDIA quickstart](docs/QWEN4_TITUS_LOOP.md#nvidia-quickstart-linux)). Upstream packages now use the main engine.
 Keep a separate profile with `"fork_q4lite": true` and the path to your own `strata-q4-lite` executable.
-
-**Validation scope.** The GPU results below are from earlier revisions. The v0.2.35 merge has CPU and mock-server
-checks only. CUDA and HIP builds, adapter parity and performance still need hardware validation.
 
 Earlier builds were run on one RX 6900 XT (gfx1030) and, by cobra91, on one RTX 5080 (Windows, CUDA 13.4: adapter complete, drafter under the loop exact,
 50.6 → 84–95 tok/s at T=3); since 2026-12-06 also built and run on AMD Strix Halo (gfx1151) with the Loop4-HC v3.0 adapter.
