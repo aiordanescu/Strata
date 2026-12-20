@@ -1831,7 +1831,8 @@ struct BTime {
 
 /// n tokens at positions s.pos .. s.pos+n-1 in one pass (the batched-prefill form of forward): every projection is
 /// a GEMM over the rows, attention one row at a time against the cache; the last row's logits in s.logits.
-void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_logits = true) {
+void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_logits = true,
+                   const float **image_rows = nullptr) {
     if (n <= 0) return;
     if (n > s.batch) {
         std::fprintf(stderr, "muse-ref: forward_batch of %d rows into a %d-row workspace\n", n, s.batch);
@@ -1858,7 +1859,19 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
     for (size_t i = 0; i < (size_t) m.kSlots - 1; ++i) prefetch(i);
     BTime bt;
     bt.mark(0);
-    for (int t = 0; t < n; ++t) embed(m, toks[t], s.xb + (size_t) t * N);
+    // Muse normalizes both token embeddings and projected pixels at the input.
+    for (int t = 0; t < n;) {
+        if (toks[t] != -1 || !image_rows) {
+            embed(m, toks[t], s.xb + (size_t) t * N);
+            ++t;
+            continue;
+        }
+        const int begin = t;
+        while (t < n && toks[t] == -1) ++t;
+        const size_t count = (size_t)(t - begin) * N;
+        CK(cudaMemcpy(s.xb + (size_t) begin * N, *image_rows, count * sizeof(float), cudaMemcpyHostToDevice));
+        *image_rows += count;
+    }
     k_rms<<<n, kThreads>>>(s.xb, nullptr, s.xb, N, m.eps);
     for (int64_t l = 0; l < m.n_layers; ++l) {
         k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "attn_norm.weight")), s.hb, N, m.eps);

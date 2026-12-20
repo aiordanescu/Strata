@@ -230,3 +230,53 @@ Pacing cannot guarantee a temperature limit. Monitor the GPU. The CLI
 rate includes the pauses. With 75% pacing, 32,752 prompt tokens and 16
 decode tokens, Q8 KV, 52 hot FFNs and 128-row batches, this machine
 measured 135.27 prompt and 13.84 decode tok/s.
+
+## Optional still images on HIP
+
+The Muse 1.5 Q4_K target can read a picture with the matching
+`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`. Keep the normal HIP engine build.
+Build the separate CPU reader with llama.cpp at
+`cd2112da81ab533ee19315bb1dc94c128f368a44`. Its mtmd API changes between
+revisions. Set LLAMA to the absolute checkout path.
+
+```sh
+cmake -S "$LLAMA" -B "$LLAMA/build" -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=ON \
+  -DGGML_CUDA=OFF -DGGML_HIP=OFF -DGGML_VULKAN=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build "$LLAMA/build" --target mtmd
+g++ -O2 -std=c++17 engine/src/museglimmer/muse_vision.cpp \
+  -I"$LLAMA/tools/mtmd" -I"$LLAMA/include" -I"$LLAMA/ggml/include" \
+  -L"$LLAMA/build/bin" -Wl,-rpath,"$LLAMA/build/bin" -lmtmd -lllama -o muse-vision
+```
+
+Install Pillow in the server environment. Add this section to the Muse
+server config, substituting the actual paths. Remove it to turn images off.
+
+```json
+{
+  "vision": {
+    "exe": "/path/to/muse-vision",
+    "model": "/path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "mmproj": "/path/to/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    "threads": 8, "max_tokens": 512, "gpu": false
+  }
+}
+```
+
+Check for `image` in the model's `architecture.input_modalities`. Use an
+OpenAI chat `image_url` part with a base64 data URL. Send up to four still
+PNG, JPEG or WebP images per request, each at most 8 MiB, 16 million pixels
+and 8192 pixels on either side. URLs, paths, animations and video are
+unsupported. Resend pictures in conversation history.
+
+The reader loads model metadata without allocating or mapping LLM weights.
+It writes mtmd projection rows in SVE1 format. The server expands each
+template patch to image start, one patch per row, then image end. Each
+position counts toward context. GENI validates the Muse 1.5 marker IDs and
+row counts, then copies projected rows before the same input RMS as text.
+Image requests bypass KV prefix reuse and clear the prefix on exit. The
+reader can still reuse an image's projection by its pixel hash.
+
+Tested on RX 6900 XT with Q8 KV, 32768 positions, 128-row chunks, 47 hot
+FFNs, no draft. A red circle and a blue square got the correct answers to
+the same question, including after a history change. Two pictures in one
+turn retained order. No CUDA, other model revisions or draft tests.

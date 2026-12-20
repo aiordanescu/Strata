@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <condition_variable>
 #include <deque>
 #include <iostream>
@@ -307,6 +308,7 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
 struct Request {
     int max_new = 1;
     Sampling smp;
+    std::string images;
     bool ignore_eos = false, cache_prompt = true;
     std::vector<int32_t> ids;
 };
@@ -322,6 +324,11 @@ bool parse_gen(const std::string& line, Request& r, std::string& err) {
         if (i > s) f.emplace_back(line.substr(s, i - s));
     }
     if (f.size() < 3) { err = "GEN needs a token count and ids"; return false; }
+    if (f.front() == "GENI") {
+        if (f.size() < 4) { err = "GENI needs an embeddings file"; return false; }
+        r.images = f[f.size()-2];
+        f.erase(f.end()-2);
+    }
     r.max_new = std::atoi(f[1].c_str());
     if (r.max_new < 1) { err = "GEN max_new must be at least 1"; return false; }
     bool penalties = false;
@@ -358,6 +365,29 @@ bool parse_gen(const std::string& line, Request& r, std::string& err) {
     if (r.ids.empty()) { err = "GEN had no ids"; return false; }
     if (r.smp.top_p <= 0.0f) r.smp.top_p = 1.0f;
     return true;
+}
+
+// Only GENI interprets the official Muse 1.5 patch ids. Validate each
+// complete run before changing any KV state. SVE1 rows use linear positions.
+bool read_images(Request& r, int width, std::vector<float>& rows) {
+    std::ifstream input(r.images, std::ios::binary);
+    int images = 0;
+    for (size_t i = 0; i < r.ids.size(); ++i) {
+        if (r.ids[i] != 200092) continue;
+        if (++images > 4 || !i || r.ids[i-1] != 200080) return false;
+        size_t first = i;
+        while (i < r.ids.size() && r.ids[i] == 200092) r.ids[i++] = -1;
+        if (i == r.ids.size() || r.ids[i] != 200081 || i-first > 1024) return false;
+        int32_t header[5];
+        if (!input.read((char*)header, sizeof(header)) || header[0] != 0x31455653 ||
+            header[1] != (int)(i-first) || header[2] != header[1] || header[3] != 1 ||
+            header[4] != width) return false;
+        size_t start = rows.size(), count = (i-first)*width;
+        rows.resize(start + count);
+        if (!input.read((char*)(rows.data()+start), count*sizeof(float))) return false;
+        for (size_t j = start; j < rows.size(); ++j) if (!std::isfinite(rows[j])) return false;
+    }
+    return images && input.peek() == EOF && !input.bad();
 }
 
 #ifdef STRATA_MUSE_DFLASH
@@ -436,8 +466,8 @@ int serve(const Model& m, const State& state0, int chunk) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
         if (line == "STOP") continue;
-        if (line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR this engine serves GEN, STOP and QUIT only (got: %.64s)\n", line.c_str());
+        if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+            std::printf("ERR this engine serves GEN, GENI, STOP and QUIT only (got: %.64s)\n", line.c_str());
             std::fflush(stdout);
             continue;
         }
@@ -462,8 +492,15 @@ int serve(const Model& m, const State& state0, int chunk) {
             continue;
         }
 
+        std::vector<float> rows;
+        if (!r.images.empty() && !read_images(r, (int)m.n_embd, rows)) {
+            std::printf("ERR invalid Muse image records or markers\n");
+            std::fflush(stdout);
+            continue;
+        }
+        const float *pixels = rows.data();
         std::size_t reuse = 0;
-        if (r.cache_prompt)
+        if (rows.empty() && r.cache_prompt)
             while (reuse < cached.size() && reuse < r.ids.size() && cached[reuse] == r.ids[reuse]) ++reuse;
         if (reuse >= r.ids.size()) reuse = r.ids.size() - 1;   // the last prompt token must be fed to give the logits
         // A matching token prefix is insufficient after a rewind: the first
@@ -509,7 +546,7 @@ int serve(const Model& m, const State& state0, int chunk) {
             if (control()) { finish = "cancel"; break; }
             const std::size_t end = std::min(r.ids.size(), done + (std::size_t) chunk);
             const auto chunk_start = std::chrono::steady_clock::now();
-            forward_batch(m, s, r.ids.data() + done, (int) (end - done), end == r.ids.size());
+            forward_batch(m, s, r.ids.data() + done, (int) (end - done), end == r.ids.size(), rows.empty() ? nullptr : &pixels);
             if (duty < 100 && end < r.ids.size())
                 std::this_thread::sleep_for((std::chrono::steady_clock::now() - chunk_start) * (100 - duty) / duty);
             for (; done < end; ++done) cached.push_back(r.ids[done]);
@@ -559,7 +596,7 @@ int serve(const Model& m, const State& state0, int chunk) {
         std::fflush(stdout);
         // the cache holds what was fed; a non-finite row leaves nothing a later turn may trust
         if (ring) oldest_swa = std::max(oldest_swa, s.pos - ring);
-        if (std::strcmp(finish, "nonfinite") == 0 || quit) cached.clear();
+        if (!rows.empty() || std::strcmp(finish, "nonfinite") == 0 || quit) cached.clear();
         if (quit) return 0;
     }
     return 0;
