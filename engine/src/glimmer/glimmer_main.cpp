@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -613,6 +614,9 @@ int main(int argc, char** argv) {
         std::string image_cache_dir;
         int image_cache_disk_mib = 2048;
         int image_cache_disk_days = 30;
+#ifdef STRATA_GLIMMER_HIP
+        HipOptions hip;
+#endif
         int split_layer = 0;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
@@ -622,6 +626,12 @@ int main(int argc, char** argv) {
             if (a == "--export-tokenizer" && i + 2 < argc) return export_tokenizer(argv[i + 1], argv[i + 2]);
             else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
+#ifdef STRATA_GLIMMER_HIP
+            else if (a == "--tier-hot" && i + 1 < argc) hip.hot_layers = std::stoi(argv[++i]);
+            else if (a == "--tier-slots" && i + 1 < argc) hip.slots = std::stoi(argv[++i]);
+            else if (a == "--chunk" && i + 1 < argc) hip.chunk = std::stoi(argv[++i]);
+            else if (a == "--draft-tokens" && i + 1 < argc) hip.draft_tokens = std::stoi(argv[++i]);
+#endif
             else if (a == "--gpus" && i + 1 < argc) gpus = std::stoi(argv[++i]);
             else if ((a == "--capacity" || a == "--max-context") && i + 1 < argc) capacity = std::stoi(argv[++i]);
             else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
@@ -681,7 +691,11 @@ int main(int argc, char** argv) {
         GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
                              mmproj_path, mmproj_keep_ram,
                              image_cache_mib, image_cache_dir, image_cache_disk_mib, image_cache_disk_days,
-                             split_layer);
+                             split_layer
+#ifdef STRATA_GLIMMER_HIP
+                             , hip
+#endif
+                             );
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));

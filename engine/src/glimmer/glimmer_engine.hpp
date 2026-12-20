@@ -1,7 +1,8 @@
 #pragma once
 // engine/src/glimmer/glimmer_engine.hpp - Inference engine interface for Muse-Glimmer 1.5 GGUF
 
-#include "glimmer_model.hpp"
+#include "glimmer_config.hpp"
+#include <memory>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -31,6 +32,15 @@ struct RunStats {
 
 enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
 
+#ifdef STRATA_GLIMMER_HIP
+struct HipOptions {
+    int hot_layers = -1;
+    int slots = 4;
+    int chunk = 128;
+    int draft_tokens = 4;
+};
+#endif
+
 class GlimmerEngine {
 public:
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
@@ -41,7 +51,11 @@ public:
                   const std::string& image_cache_dir = "",
                   int image_cache_disk_mib = 2048,
                   int image_cache_disk_days = 30,
-                  int split_layer = 0);
+                  int split_layer = 0
+#ifdef STRATA_GLIMMER_HIP
+                  , HipOptions hip = {}
+#endif
+                  );
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;

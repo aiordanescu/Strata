@@ -1,15 +1,12 @@
 # engine/src/glimmer/CMakeLists.txt - Unified Muse-Glimmer 1.5 GGUF + DFlash-2 engine (strata-glimmer)
-# HIP RDNA2 helper modules from PR #55 and nc_elastic_hip.hpp are staged in hip/.
-if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
-  return()
+if(STRATA_ENABLE_HIP)
+  set(_glimmer_sources hip/glimmer_hip.cu)
+  set_source_files_properties(hip/glimmer_hip.cu PROPERTIES LANGUAGE HIP)
+else()
+  set(_glimmer_sources glimmer_engine.cu nc_kquant_kernels.cu)
 endif()
 
-add_executable(strata-glimmer
-  glimmer_main.cpp
-  glimmer_engine.cu
-  glimmer_vision.cpp
-  nc_kquant_kernels.cu
-)
+add_executable(strata-glimmer glimmer_main.cpp glimmer_vision.cpp ${_glimmer_sources})
 strata_utf8_manifest(strata-glimmer)
 target_include_directories(strata-glimmer PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -26,16 +23,22 @@ if(STRATA_GLIMMER_AVX2)
     set_source_files_properties(glimmer_vision.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
   endif()
 endif()
-target_link_libraries(strata-glimmer PRIVATE
-  strata_kernels
-  strata_quant
-  strata_artifact
-  CUDA::cudart
-  CUDA::cuda_driver
-  CUDA::cublas
-  CUDA::cublasLt
-  Threads::Threads
-)
+target_link_libraries(strata-glimmer PRIVATE strata_quant strata_artifact Threads::Threads)
+if(STRATA_ENABLE_HIP)
+  target_link_libraries(strata-glimmer PRIVATE strata_hip_runtime)
+  target_compile_definitions(strata-glimmer PRIVATE STRATA_GLIMMER_HIP)
+  option(STRATA_MUSE_CPU_FFN "Enable AVX2/OpenMP Muse decode on Linux x86-64" OFF)
+  if(STRATA_MUSE_CPU_FFN)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+    add_library(glimmer_cpu_ffn STATIC hip/muse_cpu.cpp)
+    target_compile_options(glimmer_cpu_ffn PRIVATE -mavx2 -mfma -mf16c)
+    target_link_libraries(glimmer_cpu_ffn PRIVATE OpenMP::OpenMP_CXX)
+    target_link_libraries(strata-glimmer PRIVATE glimmer_cpu_ffn)
+    target_compile_definitions(strata-glimmer PRIVATE STRATA_MUSE_CPU_FFN)
+  endif()
+else()
+  target_link_libraries(strata-glimmer PRIVATE strata_kernels CUDA::cudart CUDA::cuda_driver CUDA::cublas CUDA::cublasLt)
+endif()
 if(MSVC)
   target_link_options(strata-glimmer PRIVATE /STACK:33554432)
 endif()
