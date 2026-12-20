@@ -280,3 +280,50 @@ Tested on RX 6900 XT with Q8 KV, 32768 positions, 128-row chunks, 47 hot
 FFNs, no draft. A red circle and a blue square got the correct answers to
 the same question, including after a history change. Two pictures in one
 turn retained order. No CUDA, other model revisions or draft tests.
+
+### 128K Q8 with still images on RX 6900 XT
+
+On 2026-12-19 the same 16 GB card and Linux HIP build at `2de24c9fc`
+served Muse Glimmer 1.5 30B Q4_K with 131,072 positions. Keep the CPU
+vision section above. Set `MUSE_HOST_EMBED=1`, `MUSE_HIP_Q4=1` and
+`MUSE_PREFILL_DUTY=70` in the server environment. Leave CPU FFN compute
+and speculative decoding off. Use these engine arguments in the config.
+
+```json
+{
+  "args": [
+    "--serve", "--model", "/path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "--max-context", "131072", "--kv", "q8", "--chunk", "128", "--tier-hot", "45"
+  ]
+}
+```
+
+Moving two more FFNs to host memory left room for the larger cache.
+All seven cold FFNs stream over PCIe on every decode step, even for
+short replies. For comparison, change only the context and hot count
+to 32768 and 47.
+
+| Positions | Hot / streamed FFNs | Min free VRAM (MiB) | Prompt (ms) | Decode (ms) | Decode tok/s | Total (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32,768 | 47 / 5 | 997 | 636.7 | 1,562.1 | 15.4 | 2.20 |
+| 131,072 | 45 / 7 | 805 | 653.8 | 1,909.3 | 12.6 | 2.57 |
+
+One streamed chat request per setting, system “You are a helpful assistant.”
+and user “Reply with only the word READY.” Temperature 0, low reasoning
+effort, 128 output cap. Both returned READY with 155 uncached input and
+24 generated tokens including 14 reasoning tokens. Timings came from
+`/v1/status` and total time includes streaming through the final event.
+VRAM samples include the desktop. These runs do not isolate the cost of
+tiering from the change in cache size.
+
+At 128K, `/v1/models` listed text and image input. The model recognized
+a red circle and streamed a valid Seattle weather tool call. No tool ran.
+Peak junction during these short checks was 93°C. The token counter
+reported 40,141 tokens for 40,000 repetitions of ` hello` in one user
+message. At 132,141 counted tokens, `/v1/messages` returned HTTP 400
+before prefill and identified the 131,072-position window.
+
+These checks cover allocation, request limits and short inference only.
+A separate 256-row CLI run reached 61,440 prompt tokens before it was
+stopped. Full-window throughput, retrieval and sustained temperatures
+remain untested on this profile.
