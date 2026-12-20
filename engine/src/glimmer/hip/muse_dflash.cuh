@@ -362,11 +362,11 @@ struct DFlash {
             int token = -1;
             for (int i = 0; i < Top; ++i) {
                 const Candidate c = candidates[t * Top + i];
-                if (c.id < 0 || c.id >= Vocab) fail("invalid draft logit");
+                if (c.id < 0 || c.id >= Vocab) return {};  // verify the target anchor alone
                 float score = c.score;
                 for (int r = 0; r < Rank; ++r)
                     score += cond[t * Rank + r] * bf16(prev[r]) * bf16(successor[c.id * Rank + r]);
-                if (!std::isfinite(score)) fail("nonfinite selector score");
+                if (!std::isfinite(score)) return {};
                 if (score > best) {
                     best = score;
                     token = c.id;

@@ -23,6 +23,8 @@ struct RunStats {
     int cached_tokens = 0;
     int generated_tokens = 0;
     int rounds = 0;
+    int proposed = 0;
+    int accepted = 0;
     double setup_s = 0.0;
     double pp_s = 0.0;
     double decode_s = 0.0;

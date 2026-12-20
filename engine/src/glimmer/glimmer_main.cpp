@@ -525,8 +525,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
         const double prompt_ms = stats.pp_s * 1000.0;
         const double decode_ms = stats.decode_s * 1000.0;
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 0\n",
-                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish);
+        std::printf("DONE %lld %d %.1f %.1f %s %d %d %d\n",
+                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish, stats.proposed, stats.accepted, stats.cached_tokens);
         std::fflush(stdout);
         if (quit) return 0;
     }

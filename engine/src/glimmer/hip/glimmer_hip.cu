@@ -1,6 +1,7 @@
 // Single-device wave32 implementation of the common Glimmer engine.
 #include "../glimmer_engine.hpp"
 #include "../glimmer_vision.hpp"
+#include <thread>
 #include "muse_sampling.hpp"
 #include "muse_prefix.hpp"
 #define STRATA_MUSE_DFLASH
@@ -63,6 +64,7 @@ struct GlimmerEngine::Impl {
     size_t bytes = 0;
     std::vector<int32_t> cached;
     int oldest = 0;
+    int duty = 100;
 
     void position(int pos, int count) {
         if (pos < 0 || count < 0 || pos > s.ctx - count || (pos && pos != s.pos))
@@ -80,9 +82,12 @@ struct GlimmerEngine::Impl {
                 if (ids[i] < 0 || ids[i] >= m.n_vocab) throw std::invalid_argument("invalid token ID");
         while (count) {
             int n = std::min(count, s.batch);
+            const auto start = Clock::now();
             forward_batch(m, s, ids, n, count == n, pixels ? &pixels : nullptr);
             ids += n;
             count -= n;
+            if (count && duty < 100)
+                std::this_thread::sleep_for((Clock::now() - start) * (100 - duty) / duty);
         }
     }
 };
@@ -98,6 +103,10 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
         throw std::invalid_argument("invalid context, chunk, draft length or tier slots");
     auto& p = *impl_;
     auto& m = p.m;
+    if (const char* duty = std::getenv("MUSE_PREFILL_DUTY")) {
+        p.duty = std::atoi(duty);
+        if (p.duty < 1 || p.duty > 100) throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+    }
     std::string err;
     size_t before, after, total;
     CK(cudaMemGetInfo(&before, &total));
@@ -209,6 +218,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     std::vector<float> logits(m.n_vocab);
     std::vector<int32_t> result;
     const int ring = *std::max_element(s.ring.begin(), s.ring.end());
+    p.verify.accepted = p.verify.proposed = 0;
     int pending = -1;
     int written = s.pos;
     while (int(result.size()) < limit) {
@@ -247,6 +257,8 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     }
     const auto end = Clock::now();
     stats.generated_tokens = result.size();
+    stats.proposed = p.verify.proposed;
+    stats.accepted = p.verify.accepted;
     stats.decode_s = std::chrono::duration<double>(end - decode).count();
     stats.wall_s = std::chrono::duration<double>(end - start).count();
     stats.tok_s = stats.decode_s > 0 ? result.size() / stats.decode_s : 0;
