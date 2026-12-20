@@ -423,6 +423,8 @@ def program_of(exe) -> str:
         name, program = ec.split_reference(text)
         return (program or GGUF_PROGRAM) if name == COMPONENT else ""
     base = text.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base in (STRATA_PROGRAM + ".bat", STRATA_PROGRAM + ".cmd"):
+        return STRATA_PROGRAM  # Windows launch wrappers use the standalone host flags.
     base = base[:-4] if base.endswith(".exe") else base
     return base if base in (GGUF_PROGRAM, STRATA_PROGRAM) else ""
 

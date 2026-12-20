@@ -260,6 +260,8 @@ class Family(Installed):
         self.assertEqual(F.program_of(PLAIN), "strata")
         self.assertEqual(F.program_of("component:strata-q4-lite/strata"), "strata")
         self.assertEqual(F.program_of("C:/c/shapes/q4_lite/engine/x/strata-q4-lite.exe"), "strata-q4-lite")
+        for suffix in (".bat", ".CMD"):
+            self.assertEqual(F.program_of("C:/test/strata-q4-lite" + suffix), "strata-q4-lite")
         self.assertEqual(F.program_of("/c/x/strata"), "strata")
         self.assertEqual(F.program_of("component:strata-hy4"), "")
         self.assertEqual(F.program_of(None), "")
