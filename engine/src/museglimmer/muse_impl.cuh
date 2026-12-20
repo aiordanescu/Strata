@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -1484,7 +1485,13 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
     return true;
 }
 
+std::string L(int64_t l, const char* s);
+#include "muse_graph.cuh"
+
 struct State {
+#ifdef __HIPCC__
+    std::shared_ptr<MuseGraphs> graphs;
+#endif
     int ctx = 4096, pos = 0;
     bool kv16 = false;   // the K / V caches are half width (the serve engine's default; the reference keeps f32)
     bool kv8 = false;    // int8 with an fp16 scale per 32 values: a quarter of f32, for the long contexts
@@ -1506,6 +1513,11 @@ float* dalloc(size_t n) {
 
 void init_state(const Model& m, State& s, int batch = 1) {
     const int N = (int) m.n_embd, FF = (int) m.n_ff, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim;
+#ifdef __HIPCC__
+    const char* graphs = std::getenv("MUSE_HIP_GRAPH");
+    if (graphs && !std::strcmp(graphs, "1") && !g_dump && !std::getenv("MUSE_BTIME"))
+        s.graphs = std::make_shared<MuseGraphs>(m.n_layers);
+#endif
     s.batch = std::max(1, batch);
     const size_t B = (size_t) s.batch;
     s.x = dalloc(N);
@@ -1755,6 +1767,11 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             CK(cudaMemcpy(s.y, y.data(), N*sizeof(float), cudaMemcpyHostToDevice));
         } else
 #endif
+#ifdef __HIPCC__
+        if (s.graphs && s.graphs->run(m, s, (int)l)) {
+            // The graph wrote s.y on the compute stream.
+        } else
+#endif
         {
             const bool tiered = m.tier.cold(l);
             const int sl = tiered ? (int) ((size_t) m.tier.ordinal[l] % (size_t) m.kSlots) : 0;
@@ -1792,6 +1809,9 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         if (btl) cudaEventRecord(ev[4]);
         CK(cudaGetLastError());
     }
+#ifdef __HIPCC__
+    if (s.graphs) s.graphs->warm = true;
+#endif
     if (want_logits) {
         k_rms<<<1, kThreads>>>(s.x, m.F("output_norm.weight"), s.h, N, m.eps);
         gemv(m, m.W("output.weight"), s.h, s.logits);
