@@ -429,7 +429,10 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
         if not paths:
             r.reason = "no test files found for " + " ".join(targets)
             return r
-        if ctx.shard:   # --shard I/N: every N-th test file (for a machine that allows only short jobs); the shards together are the whole step
+        if ctx.shard and name == "snapshot":
+            # Split large files across runners after collection (snapshot/conftest.py).
+            extra = [*extra, "--snapshot-shard=%d/%d" % ctx.shard]
+        elif ctx.shard:   # --shard I/N: every N-th test file (for a machine that allows only short jobs); the shards together are the whole step
             i, n = ctx.shard
             files = []
             for pth in paths:
@@ -623,7 +626,7 @@ def main(argv=None):
     ap.add_argument("--json", help="also write the result to this file")
     ap.add_argument("--strict", action="store_true", help="exit 2 when a step could not run")
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every step's timeout")
-    ap.add_argument("--shard", help="I/N: run every N-th test file of the Python steps (e.g. 1/4), for a machine with short job limits")
+    ap.add_argument("--shard", help="I/N: run every N-th Python test file (individual tests for snapshot) (e.g. 1/4), for a machine with short job limits")
     ap.add_argument("--jobs", type=int, default=max(2, min(16, (os.cpu_count() or 4) // 2)), help="build/test parallelism")
     a = ap.parse_args(argv)
     if a.list:

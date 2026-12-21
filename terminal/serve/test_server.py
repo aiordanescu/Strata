@@ -6358,13 +6358,15 @@ class SilentEngine(unittest.TestCase):
 
     def test_death_note_reports_abort_on_posix_sigabrt_without_memory_evidence(self):
         self._as_a_posix_pc()
-        # #9850: on POSIX, SIGABRT (-6) with no GPU/RAM/watchdog evidence in the log is an explicit abort, not an OOM kill
+        import signal
+        # #9850: simulate a negative POSIX status with the host signal number (Windows uses 22).
+        # SIGABRT with no GPU/RAM/watchdog evidence in the log is an explicit abort, not an OOM kill
         import tempfile
         engine = self.bare(0.3)
         with tempfile.TemporaryDirectory() as d:
             engine.log_path = os.path.join(d, "e.log")
             open(engine.log_path, "w").close()
-            engine.proc.poll.return_value = -6
+            engine.proc.poll.return_value = -int(signal.SIGABRT)
             note = engine.death_note()
         self.assertIn("aborted", note)
         self.assertIn("SIGABRT", note)

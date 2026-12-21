@@ -151,7 +151,7 @@ class EndGame(unittest.TestCase):
         def faults(path, start, end, nth):
             if end - start < 1:
                 return None
-            return ("slow", 0.4) if (start == crawler_at and nth == 1) else ("slow", 0.05)        # 16 KiB per 0.4 s against 16 KiB per 0.05 s (a wide gap: Windows waits in 15.6 ms steps)
+            return ("slow", 0.4) if (start == crawler_at and nth == 1) else ("slow", 0.025)       # 16 KiB per 0.4 s against 16 KiB per 0.025 s (a wide gap: Windows waits in 15.6 ms steps)
 
         t = time.monotonic()
         with base.Server(delay=0.0, faults=faults) as srv, \
