@@ -18,7 +18,7 @@ import sys
 from argparse import Namespace
 from unittest import mock
 
-from .world import ROOT, World, context_for
+from .world import ROOT, World, context_for, machine_sys
 
 NOT_DRIVEN = {
     "arc_a750": "Intel Arc: setup.py hands over to sycl/setup_intel.py (sycl_setup), which writes its own config; it is not behind a seam yet",
@@ -139,7 +139,8 @@ def drive_setup(world: World) -> dict:
     notes = io.StringIO()
     lib = ProbeLib(setup, world)
     # not a hybrid CPU (setup adds --pool-workers on one: Boston's 8 P + 16 E cores changed 12 goldens): the class decides, not the host
-    with world.patched(), mock.patch.object(os, "cpu_count", lambda: 16), mock.patch.object(setup, "cpu_cores", lambda: None), \
+    with world.patched(), mock.patch.object(setup, "sys", machine_sys(world.machine)), \
+            mock.patch.object(os, "cpu_count", lambda: 16), mock.patch.object(setup, "cpu_cores", lambda: None), \
             mock.patch.object(setup, "WIN", lib.WIN),             mock.patch.object(setup, "EXE", lib.EXE), mock.patch.object(setup, "VEXE", lib.VEXE):     # setup's own helpers read these globals: the class decides, not the host
         cfg, summary = _qwen(setup, world, lib, notes)
         eng = engine_start(world, dict(cfg))

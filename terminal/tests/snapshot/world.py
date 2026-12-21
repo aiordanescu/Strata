@@ -21,6 +21,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+def machine_sys(machine):
+    return _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[machine.os])
+
+
 class _SysAs:
     """The `sys` module with one answer changed: `platform`. A module under test that asks `sys.platform` gets the simulated machine's system; every other name is the real sys."""
 
@@ -248,7 +252,7 @@ class World:
             # catalog's "no pictures on an Intel Arc on Linux" (T14). Their `sys` answers the machine's platform; everything else is the real sys.
             from strata_control import childenv
             from strata_cli.launch import catalog as launch_catalog
-            as_machine = _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[m.os])
+            as_machine = machine_sys(m)
             st.enter_context(mock.patch.object(childenv, "sys", as_machine))
             st.enter_context(mock.patch.object(launch_catalog, "sys", as_machine))
             # The launch's Intel GGUF route (an Arc card, a UD GGUF set: `--backend sycl` in the setup arguments) is closed on a Windows host: runner.WINDOWS (os.name == "nt")
@@ -258,6 +262,8 @@ class World:
             from strata_cli.launch import runner as launch_runner
             from strata_control import intel_app
             st.enter_context(mock.patch.object(launch_runner, "WINDOWS", False))
+            # A macOS host would otherwise strip the simulated Linux/Windows setup flags.
+            st.enter_context(mock.patch.object(launch_runner, "sys", as_machine))
             st.enter_context(mock.patch.object(intel_app, "sys", as_machine))
             yield self
         os.environ.clear()

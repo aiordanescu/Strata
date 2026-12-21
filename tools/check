@@ -431,7 +431,7 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
             return r
         if ctx.shard and name == "snapshot":
             # Split large files across runners after collection (snapshot/conftest.py).
-            extra = [*extra, "--snapshot-shard=%d/%d" % ctx.shard]
+            paths.append("--snapshot-shard=%d/%d" % ctx.shard)
         elif ctx.shard:   # --shard I/N: every N-th test file (for a machine that allows only short jobs); the shards together are the whole step
             i, n = ctx.shard
             files = []
