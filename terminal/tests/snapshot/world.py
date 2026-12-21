@@ -237,6 +237,10 @@ class World:
             st.enter_context(mock.patch.object(engine_component, "detect_backend", lambda: (m.backend, "snapshot")))
             st.enter_context(mock.patch.object(engine_component, "cuda_archs_present", lambda: archs if m.backend == "cuda" else []))
             st.enter_context(mock.patch.object(engine_component, "hip_archs_present", lambda: archs if m.backend == "hip" else []))
+            # The graph scheduling workaround probes the visible cards separately.
+            from serve import hip_card_repair
+            st.enter_context(mock.patch.object(hip_card_repair, "card_archs",
+                                               lambda: dict(enumerate(archs)) if m.backend == "hip" else {}))
             with contextlib.suppress(ImportError):
                 from serve import telemetry
                 st.enter_context(mock.patch.object(telemetry, "gpu_reader", lambda *a, **k: Reader()))
