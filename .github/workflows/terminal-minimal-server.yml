@@ -32,7 +32,8 @@ jobs:
   fake-engine:
     name: Linux / runtime requirements only
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The full suite alone takes 17-20 minutes before setup and smoke checks.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
