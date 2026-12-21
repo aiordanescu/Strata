@@ -1,7 +1,8 @@
 #pragma once
 // engine/src/glimmer/glimmer_engine.hpp - Inference engine interface for Muse-Glimmer 1.5 GGUF
 
-#include "glimmer_model.hpp"
+#include "glimmer_config.hpp"
+#include <memory>
 #include <cstdint>
 #include <functional>
 #include <random>
@@ -16,6 +17,9 @@ struct SampleOptions {
     float top_p = 1.0f;
     float min_p = 0.0f;
     uint64_t seed = 0;
+#ifdef STRATA_GLIMMER_HIP
+    bool ignore_eos = false;
+#endif
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
@@ -56,6 +60,15 @@ struct BatchResult {
     RunStats stats;
 };
 
+#ifdef STRATA_GLIMMER_HIP
+struct HipOptions {
+    int hot_layers = -1;
+    int slots = 4;
+    int chunk = 128;
+    int draft_tokens = 4;
+};
+#endif
+
 class GlimmerEngine {
 public:
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
@@ -67,7 +80,11 @@ public:
                   int image_cache_disk_mib = 2048,
                   int image_cache_disk_days = 30,
                   int split_layer = 0,
-                  int max_batch = 1);
+                  int max_batch = 1
+#ifdef STRATA_GLIMMER_HIP
+                  , HipOptions hip = {}
+#endif
+                  );
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;
